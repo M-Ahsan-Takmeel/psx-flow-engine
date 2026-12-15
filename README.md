@@ -1,5 +1,14 @@
 # psx-flow-engine
 
+![PSX Institutional Flow & Sector Rotation Matrix](output/psx_fipi_lipi_heatmap.png)
+
+![Data: synthetic demo](https://img.shields.io/badge/data-synthetic%20demo-orange)
+
+> **Chart provenance:** the heatmap above was generated with
+> `main.py --mode demo` using the synthetic price/flow generator. After fetching
+> or staging real exports, run `main.py --mode real` to regenerate it and update
+> this badge to `real`.
+
 Analytics engine for NCCPL participant-wise flow data on the Pakistan Stock
 Exchange (PSX): cohort-level positioning, sector rotation, forward-return
 regressions, and Hidden Markov market regimes.
@@ -7,10 +16,12 @@ regressions, and Hidden Markov market regimes.
 ## Status
 
 **All steps complete** — environment/config, synthetic data generator, unified
-demo/real ingestion, a dedicated NCCPL/PSX real-data adapter, the zero-lookahead
-feature matrix, lead-lag inference, 3-state HMM regimes, and the publication
-heatmap. `main.py --mode demo` runs the whole pipeline end to end; real exports
-drop into `data/raw/` and run with `main.py --mode real`.
+demo/real ingestion, a dedicated NCCPL/PSX real-data adapter, a PSX price
+fetcher plus NCCPL FIPI/LIPI merger, the zero-lookahead feature matrix,
+lead-lag inference, 3-state HMM regimes, and the publication heatmap.
+`main.py --mode demo` runs the whole pipeline end to end; real exports drop into
+`data/raw/` (or are fetched with `src/fetch_real_data.py`) and run with
+`main.py --mode real`.
 
 ## Environment
 
@@ -44,6 +55,7 @@ psx-flow-engine/
 │   ├── mock_data.py    # synthetic price/flow generator
 │   ├── ingest.py       # unified demo/real loaders + validation
 │   ├── nccpl_parser.py # real NCCPL/PSX adapter + alias mapping
+│   ├── fetch_real_data.py # PSX EOD fetcher + FIPI/LIPI merger
 │   ├── features.py     # flow shocks, controls, forward targets
 │   ├── models.py       # lead-lag OLS/IC/Granger + HMM regimes
 │   └── visualize.py    # two-panel dark heatmap (Agg backend)
@@ -57,6 +69,7 @@ psx-flow-engine/
 │   ├── test_mock_data.py
 │   ├── test_ingest.py
 │   ├── test_nccpl_parser.py
+│   ├── test_fetch_real_data.py
 │   ├── test_features.py
 │   ├── test_models.py
 │   └── test_pipeline.py
@@ -134,6 +147,41 @@ normalised automatically. Rows are filtered to `market_type == "Equity"`
 (dropping T-Bill/Sukuk debt flows), and every `(date, sector)` group is asserted
 to satisfy `abs(sum(net_pkr)) < 1e-3`. Price files are optional; without one,
 an empty price frame is returned.
+
+### Fetching real inputs (`src/fetch_real_data.py`)
+
+Two commands move the project from demo data to real data:
+
+```bash
+# 1. PSX end-of-day prices for one liquid ticker per sector
+.venv/bin/python -m src.fetch_real_data --fetch-prices
+
+# 2. Merge every FIPI/LIPI export in a staging folder
+.venv/bin/python -m src.fetch_real_data --merge-nccpl-dir data/raw/nccpl
+```
+
+`--fetch-prices` calls `https://dps.psx.com.pk/timeseries/eod/{SYMBOL}` with a
+browser `User-Agent`, a 1-second delay between requests and two bounded
+retries. The sector → ticker map lives in `PSX_SECTOR_TICKERS` in
+`src/config.py` (for example `Commercial Banks → HBL`, `Cement → LUCK`), so a
+different constituent can be tracked without touching the pipeline. Turnover is
+computed as `close * volume`; missing OHLC fields fall back to close. Failed
+symbols are logged and skipped, and the command only fails when no sector
+returns usable rows. Output is `data/raw/psx_sector_prices.csv` in the schema
+below.
+
+`--merge-nccpl-dir` recursively reads every CSV/XLSX below the folder, maps
+client types and sector aliases through `src/nccpl_parser.py`, tags
+`Market Type = Equity`, drops debt/non-target rows, and merges FIPI + LIPI on
+`(date, sector, cohort)`. Missing cohorts are filled with zeros and each
+`(date, sector)` block is rebalanced so all 11 cohorts net to zero. The written
+`data/raw/nccpl_fipi_lipi.csv` is then re-parsed by the adapter as a validation
+step.
+
+Useful flags: `--sectors`, `--prices-out`, `--flows-out`, `--delay`,
+`--timeout` and `--log-level`. Both jobs are covered by offline tests (fake
+HTTP session and local FIPI/LIPI fixtures); pytest never touches the live PSX
+endpoint.
 
 ### Real data inputs (`src/nccpl_parser.py`)
 
@@ -293,6 +341,11 @@ filtering, the cross-sectional zero-sum identity, zero-lookahead forward
 returns, reference-cohort removal preventing singular OLS, three distinct HMM
 states, and a non-empty PNG render.
 
+The committed `output/psx_fipi_lipi_heatmap.png` and `output/*.csv` matrices are
+tracked so the chart and result tables render directly on GitHub; generated
+Parquet files, `.venv/` and caches stay gitignored. The badge at the top records
+whether the committed chart is demo or real output.
+
 ## Design pipeline
 
 1. **Ingest** — `src.nccpl_parser` reads raw NCCPL/PSX exports from
@@ -315,6 +368,8 @@ states, and a non-empty PNG render.
 ```bash
 .venv/bin/python main.py --mode demo  # full pipeline -> output/psx_fipi_lipi_heatmap.png
 .venv/bin/python main.py --mode real  # same, using data/raw exports
+.venv/bin/python -m src.fetch_real_data --fetch-prices  # PSX EOD -> data/raw
+.venv/bin/python -m src.fetch_real_data --merge-nccpl-dir data/raw/nccpl
 .venv/bin/python -m src.nccpl_parser --raw-dir data/raw  # inspect real exports
 .venv/bin/python -m src.mock_data     # (re)build synthetic Parquet files
 .venv/bin/python -m src.ingest        # load demo data and print shapes / zero-sum

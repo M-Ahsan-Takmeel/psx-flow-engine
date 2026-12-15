@@ -55,7 +55,12 @@ Add at least one flow export and rerun `main.py --mode real`:
 CSV, XLSX and multi-sheet workbooks are all supported. Client types such as
 FOREIGN CORPORATES, BANKS / DFI and BROKER PROPRIETARY TRADING are mapped
 automatically; unmapped rows are logged and skipped. See README.md
-("Real data inputs") for the full schema and accepted aliases."""
+("Real data inputs") for the full schema and accepted aliases.
+
+Build these files automatically with:
+
+  .venv/bin/python -m src.fetch_real_data --fetch-prices
+  .venv/bin/python -m src.fetch_real_data --merge-nccpl-dir <staging-folder>"""
 
 
 def run_pipeline(

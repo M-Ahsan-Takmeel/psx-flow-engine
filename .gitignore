@@ -2,9 +2,13 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+*.parquet
 data/raw/*
 data/processed/*
 output/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
 !output/.gitkeep
+# The README embeds the chart and links the result tables, so keep these.
+!output/psx_fipi_lipi_heatmap.png
+!output/*.csv

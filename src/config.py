@@ -71,6 +71,33 @@ TARGET_SECTORS: tuple[str, ...] = (
 )
 
 # ---------------------------------------------------------------------------
+# Real-data fetcher (PSX data portal)
+# ---------------------------------------------------------------------------
+# PSX's data portal serves a per-symbol end-of-day timeseries as JSON.
+PSX_EOD_URL_TEMPLATE: str = "https://dps.psx.com.pk/timeseries/eod/{symbol}"
+PSX_USER_AGENT: str = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+)
+PSX_REQUEST_DELAY_SECONDS: float = 1.0
+PSX_REQUEST_TIMEOUT_SECONDS: float = 30.0
+PSX_MAX_RETRIES: int = 2
+
+# Liquid representative ticker for every tracked sector.  The fetcher queries
+# ``PSX_EOD_URL_TEMPLATE`` once per sector, so change these symbols to track a
+# different constituent without touching the pipeline.  Keys must match
+# ``TARGET_SECTORS`` exactly and values must be upper-case PSX symbols.
+PSX_SECTOR_TICKERS: dict[str, str] = {
+    "Commercial Banks": "HBL",
+    "Oil & Gas Exploration": "OGDC",
+    "Cement": "LUCK",
+    "Fertilizer": "FFC",
+    "Technology & Communication": "SYS",
+    "Power Generation": "HUBC",
+    "Oil & Gas Marketing": "PSO",
+}
+
+# ---------------------------------------------------------------------------
 # Modelling constants
 # ---------------------------------------------------------------------------
 TURNOVER_ROLLING_WINDOW: int = 20
@@ -104,6 +131,26 @@ def _validate_config() -> None:
         raise ValueError(f"Expected 7 target sectors, found {len(TARGET_SECTORS)}.")
     if len(set(TARGET_SECTORS)) != len(TARGET_SECTORS):
         raise ValueError("TARGET_SECTORS contains duplicate names.")
+
+    if set(PSX_SECTOR_TICKERS) != set(TARGET_SECTORS):
+        raise ValueError("PSX_SECTOR_TICKERS must cover exactly TARGET_SECTORS.")
+    invalid_tickers = [
+        ticker
+        for ticker in PSX_SECTOR_TICKERS.values()
+        if not ticker or ticker != ticker.upper() or not ticker.isalnum()
+    ]
+    if invalid_tickers:
+        raise ValueError(
+            f"PSX_SECTOR_TICKERS must be upper-case alphanumeric symbols: {invalid_tickers}."
+        )
+    if len(set(PSX_SECTOR_TICKERS.values())) != len(PSX_SECTOR_TICKERS):
+        raise ValueError("PSX_SECTOR_TICKERS contains duplicate symbols.")
+    if PSX_REQUEST_DELAY_SECONDS < 0:
+        raise ValueError("PSX_REQUEST_DELAY_SECONDS must be non-negative.")
+    if PSX_REQUEST_TIMEOUT_SECONDS <= 0:
+        raise ValueError("PSX_REQUEST_TIMEOUT_SECONDS must be positive.")
+    if PSX_MAX_RETRIES < 0:
+        raise ValueError("PSX_MAX_RETRIES must be non-negative.")
 
     if TURNOVER_ROLLING_WINDOW <= 0:
         raise ValueError("TURNOVER_ROLLING_WINDOW must be positive.")
