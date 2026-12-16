@@ -153,22 +153,28 @@ an empty price frame is returned.
 Two commands move the project from demo data to real data:
 
 ```bash
-# 1. PSX end-of-day prices for one liquid ticker per sector
+# 1. PSX historical prices for each liquid sector basket
 .venv/bin/python -m src.fetch_real_data --fetch-prices
 
 # 2. Merge every FIPI/LIPI export in a staging folder
 .venv/bin/python -m src.fetch_real_data --merge-nccpl-dir data/raw/nccpl
 ```
 
-`--fetch-prices` calls `https://dps.psx.com.pk/timeseries/eod/{SYMBOL}` with a
-browser `User-Agent`, a 1-second delay between requests and two bounded
-retries. The sector → ticker map lives in `PSX_SECTOR_TICKERS` in
-`src/config.py` (for example `Commercial Banks → HBL`, `Cement → LUCK`), so a
-different constituent can be tracked without touching the pipeline. Turnover is
-computed as `close * volume`; missing OHLC fields fall back to close. Failed
-symbols are logged and skipped, and the command only fails when no sector
-returns usable rows. Output is `data/raw/psx_sector_prices.csv` in the schema
-below.
+`--fetch-prices` POSTs each constituent to the PSX Data Portal historical page
+(`https://dps.psx.com.pk/historical`) with a browser `User-Agent`,
+`X-Requested-With: XMLHttpRequest`, the historical-page `Referer`, a 1-second
+delay between requests and two bounded retries. The response is an HTML table
+with `TIME/OPEN/HIGH/LOW/CLOSE/VOLUME` columns, parsed with BeautifulSoup's
+built-in `html.parser` (no `lxml` or extra C dependency required). Turnover is
+`close * volume` per constituent.
+
+The sector → basket map lives in `PSX_SECTOR_BASKETS` in `src/config.py` (for
+example `Commercial Banks → MEBL, MCB, UBL, HBL, BAHL`). Constituent rows are
+combined per `(date, sector)` by summing volume and turnover and computing
+turnover-weighted OHLC, then each sector is rebased to a close of `1000.0` on
+its first date. Failed symbols are logged and skipped, and the command only
+fails when no constituent returns usable rows. Output is
+`data/raw/psx_sector_prices.csv` in the schema below.
 
 `--merge-nccpl-dir` recursively reads every CSV/XLSX below the folder, maps
 client types and sector aliases through `src/nccpl_parser.py`, tags

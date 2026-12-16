@@ -3,10 +3,12 @@
 Two independent jobs live here, both driven from the command line:
 
 ``--fetch-prices``
-    Query the PSX data portal once per tracked sector and write
+    POST each symbol in ``PSX_SECTOR_BASKETS`` to the PSX data portal's
+    historical page, parse the returned HTML table, and build a
+    turnover-weighted sector index.  Results are written to
     ``data/raw/psx_sector_prices.csv`` in the schema documented in
-    ``README.md``.  Requests use a browser ``User-Agent``, a polite delay and
-    bounded retries; a failed symbol is logged and skipped so one bad endpoint
+    ``README.md``.  Requests use browser headers, a polite delay and bounded
+    retries; a failed symbol is logged and skipped so one bad constituent
     cannot abort the whole run.
 
 ``--merge-nccpl-dir``
@@ -26,25 +28,25 @@ Examples
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import requests
+from bs4 import BeautifulSoup
 
 from src.config import (
     COHORTS,
-    PSX_EOD_URL_TEMPLATE,
+    PSX_HISTORICAL_URL,
     PSX_MAX_RETRIES,
     PSX_REQUEST_DELAY_SECONDS,
     PSX_REQUEST_TIMEOUT_SECONDS,
-    PSX_SECTOR_TICKERS,
+    PSX_SECTOR_BASKETS,
     PSX_USER_AGENT,
     RAW_DATA_DIR,
     TARGET_SECTORS,
@@ -93,7 +95,7 @@ class PsxFetchError(RuntimeError):
 
 
 class PsxPayloadError(PsxFetchError):
-    """Raised when a PSX response is not the expected JSON timeseries."""
+    """Raised when a PSX response does not contain the expected history table."""
 
 
 # ---------------------------------------------------------------------------
@@ -127,62 +129,6 @@ def _find_column(frame: pd.DataFrame, aliases: tuple[str, ...]) -> str | None:
         if alias in frame.columns:
             return alias
     return None
-
-
-def _rows_from_list(rows: list[Any]) -> list[Any]:
-    if not rows:
-        return []
-    first = rows[0]
-    if isinstance(first, Mapping):
-        return rows
-    if isinstance(first, (list, tuple)):
-        header = [_normalise_key(cell) for cell in first]
-        if not any(alias in header for alias in _CLOSE_KEYS):
-            raise PsxPayloadError(
-                "Array payload needs a header row containing a close/price column."
-            )
-        return [dict(zip(header, row)) for row in rows[1:]]
-    raise PsxPayloadError(f"Unsupported row type: {type(first).__name__}.")
-
-
-def _unwrap_payload(payload: Any) -> list[Any]:
-    """Return the row list from a JSON string, list, or wrapped mapping."""
-    if isinstance(payload, str):
-        text = payload.strip()
-        if not text:
-            raise PsxPayloadError("PSX returned an empty response.")
-        if text.startswith("<"):
-            raise PsxPayloadError(
-                "PSX returned HTML instead of JSON; the endpoint may require a "
-                "browser session or has changed."
-            )
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise PsxPayloadError(f"PSX response is not valid JSON: {exc}") from exc
-
-    if isinstance(payload, list):
-        return _rows_from_list(payload)
-
-    if isinstance(payload, Mapping):
-        normalised = {_normalise_key(key): value for key, value in payload.items()}
-        if any(alias in normalised for alias in _CLOSE_KEYS):
-            return [payload]
-        for key in _WRAPPER_KEYS:
-            if key not in normalised:
-                continue
-            nested = normalised[key]
-            if isinstance(nested, list):
-                return _rows_from_list(nested)
-            if isinstance(nested, Mapping):
-                try:
-                    return _unwrap_payload(nested)
-                except PsxPayloadError:
-                    continue
-        keys = ", ".join(sorted(normalised)[:8])
-        raise PsxPayloadError(f"No row list found in PSX payload (keys: {keys}).")
-
-    raise PsxPayloadError(f"Unsupported PSX payload type: {type(payload).__name__}.")
 
 
 def _to_numeric(series: pd.Series) -> pd.Series:
@@ -247,40 +193,63 @@ def _empty_prices() -> pd.DataFrame:
     return prices
 
 
-def parse_psx_eod_payload(
-    payload: Any,
+def _row_cells(row: Any) -> list[str]:
+    return [cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"])]
+
+
+def _find_history_table(soup: BeautifulSoup) -> tuple[list[str], list[Any]] | None:
+    """Return ``(header_keys, data_rows)`` for the first matching history table."""
+    required = {"open", "high", "low", "close", "volume"}
+    for table in soup.find_all("table"):
+        rows = table.find_all("tr")
+        for index, row in enumerate(rows):
+            header = [_normalise_key(cell) for cell in _row_cells(row)]
+            if required <= set(header) and any(alias in header for alias in _DATE_KEYS):
+                return header, rows[index + 1 :]
+    return None
+
+
+def parse_psx_historical_html(
+    html: str,
     *,
     sector: str,
     symbol: str = "<unknown>",
 ) -> pd.DataFrame:
-    """Parse one PSX ``/timeseries/eod/{symbol}`` payload into tidy prices.
+    """Parse the PSX ``POST /historical`` HTML table into tidy constituent prices.
 
-    The parser accepts a JSON string, a bare list of row objects, a list of
-    header/row arrays, or a mapping wrapping the rows under ``data`` /
-    ``timeseries`` / ``result``.  Rows missing a date or close are dropped;
-    missing OHLC fields fall back to close and turnover is always
-    ``close * volume``.
+    The table must expose ``TIME``, ``OPEN``, ``HIGH``, ``LOW``, ``CLOSE`` and
+    ``VOLUME`` columns (case/whitespace insensitive).  Rows missing a date or
+    close are dropped, missing OHLC fields fall back to close, and turnover is
+    always ``close * volume`` for that constituent.
     """
-    rows = _unwrap_payload(payload)
-    if not rows:
-        return _empty_prices()
+    if not html or not str(html).strip():
+        raise PsxPayloadError(f"{symbol}: PSX returned an empty historical response.")
 
-    records: list[dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, Mapping):
-            raise PsxPayloadError(f"{symbol}: row is not an object: {type(row).__name__}.")
-        records.append({_normalise_key(key): value for key, value in row.items()})
+    soup = BeautifulSoup(str(html), "html.parser")
+    found = _find_history_table(soup)
+    if found is None:
+        raise PsxPayloadError(
+            f"{symbol}: no PSX historical table with TIME/OPEN/HIGH/LOW/CLOSE/VOLUME "
+            "columns was found."
+        )
+    header, data_rows = found
+
+    records: list[dict[str, str]] = []
+    for row in data_rows:
+        cells = _row_cells(row)
+        if len(cells) < len(header):
+            continue
+        records.append(dict(zip(header, cells)))
+
+    if not records:
+        return _empty_prices()
 
     frame = pd.DataFrame(records)
-    if frame.empty:
-        return _empty_prices()
-
     date_col = _find_column(frame, _DATE_KEYS)
     close_col = _find_column(frame, _CLOSE_KEYS)
     if date_col is None or close_col is None:
-        available = ", ".join(map(str, frame.columns[:10]))
         raise PsxPayloadError(
-            f"{symbol}: payload needs date and close columns (found: {available})."
+            f"{symbol}: historical table is missing a date or close column."
         )
 
     open_col = _find_column(frame, _OPEN_KEYS)
@@ -290,9 +259,9 @@ def parse_psx_eod_payload(
 
     close = _to_numeric(frame[close_col])
     volume = (
-        _to_numeric(frame[volume_col])
+        _to_numeric(frame[volume_col]).fillna(0.0)
         if volume_col is not None
-        else pd.Series(float("nan"), index=frame.index, dtype="float64")
+        else pd.Series(0.0, index=frame.index, dtype="float64")
     )
 
     out = pd.DataFrame(
@@ -324,28 +293,29 @@ def parse_psx_eod_payload(
 # ---------------------------------------------------------------------------
 
 
-def fetch_psx_eod(
+def fetch_psx_historical(
     symbol: str,
     *,
     session: Any | None = None,
     timeout: float = PSX_REQUEST_TIMEOUT_SECONDS,
     max_retries: int = PSX_MAX_RETRIES,
     sleep: Any = time.sleep,
-    url_template: str = PSX_EOD_URL_TEMPLATE,
-) -> Any:
-    """Fetch one symbol's EOD JSON with browser headers and bounded retries."""
-    url = url_template.format(symbol=symbol)
+    url: str = PSX_HISTORICAL_URL,
+) -> str:
+    """POST one symbol to ``/historical`` and return the HTML history table."""
     client = session if session is not None else requests
     headers = {
         "User-Agent": PSX_USER_AGENT,
-        "Accept": "application/json, text/plain, */*",
-        "Referer": f"https://dps.psx.com.pk/company/{symbol}",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": PSX_HISTORICAL_URL,
     }
 
     last_error: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
-            response = client.get(url, headers=headers, timeout=timeout)
+            response = client.post(
+                url, data={"symbol": symbol}, headers=headers, timeout=timeout
+            )
         except requests.RequestException as exc:
             last_error = exc
             if attempt < max_retries:
@@ -362,22 +332,82 @@ def fetch_psx_eod(
             raise PsxFetchError(f"{symbol}: PSX returned HTTP {status}.")
 
         text = getattr(response, "text", "")
-        if text and text.lstrip().startswith("<"):
-            raise PsxPayloadError(
-                f"{symbol}: PSX returned HTML instead of JSON; the endpoint may "
-                "require a browser session or has changed."
-            )
-        try:
-            return response.json()
-        except (ValueError, AttributeError):
-            if not text:
-                raise PsxPayloadError(f"{symbol}: PSX returned an empty response.")
-            try:
-                return json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise PsxPayloadError(f"{symbol}: invalid JSON response: {exc}") from exc
+        if not text or not text.strip():
+            raise PsxPayloadError(f"{symbol}: PSX returned an empty response.")
+        return text
 
-    raise PsxFetchError(f"{symbol}: could not fetch PSX EOD data ({last_error}).")
+    raise PsxFetchError(f"{symbol}: could not fetch PSX historical data ({last_error}).")
+
+
+def aggregate_sector_baskets(constituent_prices: pd.DataFrame) -> pd.DataFrame:
+    """Build turnover-weighted sector indices from constituent rows.
+
+    Volume and turnover are summed per ``(date, sector)``.  OHLC fields are
+    weighted by each constituent's ``total_traded_value_pkr`` (falling back to
+    equal weights when every constituent has zero turnover), then scaled so
+    each sector's first close is ``1000.0``.
+    """
+    if constituent_prices.empty:
+        return _empty_prices()
+
+    missing = [column for column in PRICE_COLUMNS if column not in constituent_prices.columns]
+    if missing:
+        raise ValueError(f"Constituent prices are missing columns: {missing}.")
+
+    frame = constituent_prices[PRICE_COLUMNS].copy()
+    frame["date"] = pd.to_datetime(frame["date"])
+    frame = frame.dropna(subset=["date", "sector", "close"])
+    if frame.empty:
+        return _empty_prices()
+
+    frame["volume"] = pd.to_numeric(frame["volume"], errors="coerce").fillna(0.0)
+    frame["total_traded_value_pkr"] = pd.to_numeric(
+        frame["total_traded_value_pkr"], errors="coerce"
+    )
+    frame["total_traded_value_pkr"] = frame["total_traded_value_pkr"].fillna(
+        frame["close"] * frame["volume"]
+    )
+
+    weight = frame["total_traded_value_pkr"].where(
+        frame["total_traded_value_pkr"] > 0,
+        frame["close"] * frame["volume"],
+    )
+    frame["_weight"] = weight.where(weight > 0, 0.0)
+    keys = ["date", "sector"]
+    frame["_weight_sum"] = frame.groupby(keys)["_weight"].transform("sum")
+    for field in ("open", "high", "low", "close"):
+        weighted = frame[field] * frame["_weight"]
+        frame[f"_{field}_weighted"] = weighted.groupby(
+            [frame["date"], frame["sector"]]
+        ).transform("sum")
+        frame[f"_{field}_simple"] = frame.groupby(keys)[field].transform("mean")
+
+    spec: dict[str, tuple[str, str]] = {
+        "volume": ("volume", "sum"),
+        "total_traded_value_pkr": ("total_traded_value_pkr", "sum"),
+        "_weight_sum": ("_weight_sum", "first"),
+    }
+    for field in ("open", "high", "low", "close"):
+        spec[f"_{field}_weighted"] = (f"_{field}_weighted", "first")
+        spec[f"_{field}_simple"] = (f"_{field}_simple", "first")
+
+    grouped = frame.groupby(keys, as_index=False).agg(**spec)
+    for field in ("open", "high", "low", "close"):
+        weighted = grouped[f"_{field}_weighted"] / grouped["_weight_sum"]
+        grouped[field] = weighted.where(
+            grouped["_weight_sum"] > 0, grouped[f"_{field}_simple"]
+        )
+
+    grouped = grouped.sort_values(["sector", "date"]).reset_index(drop=True)
+    base = grouped.groupby("sector")["close"].transform("first")
+    scale = (1000.0 / base).where(base.notna() & (base > 0), 1.0)
+    for field in ("open", "high", "low", "close"):
+        grouped[field] = grouped[field] * scale
+
+    return (
+        grouped.sort_values(["date", "sector"])[PRICE_COLUMNS]
+        .reset_index(drop=True)
+    )
 
 
 def write_price_csv(prices: pd.DataFrame, path: Path | str = DEFAULT_PRICES_PATH) -> Path:
@@ -410,58 +440,63 @@ def fetch_sector_prices(
     timeout: float = PSX_REQUEST_TIMEOUT_SECONDS,
     max_retries: int = PSX_MAX_RETRIES,
     sleep: Any = time.sleep,
-    url_template: str = PSX_EOD_URL_TEMPLATE,
+    url: str = PSX_HISTORICAL_URL,
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Fetch one representative ticker per sector and write a price CSV.
+    """Fetch every sector basket and write the aggregated price CSV.
 
     Returns ``(prices, failures)``.  Individual symbols that fail are logged
-    and skipped; :class:`PsxFetchError` is raised only when no sector succeeds.
+    and skipped; :class:`PsxFetchError` is raised only when no constituent
+    returns usable rows.
     """
     selected = list(sectors) if sectors is not None else list(TARGET_SECTORS)
-    unknown = sorted(set(selected) - set(PSX_SECTOR_TICKERS))
+    unknown = sorted(set(selected) - set(PSX_SECTOR_BASKETS))
     if unknown:
         raise ValueError(f"Unknown sector(s): {unknown}. Choose from {list(TARGET_SECTORS)}.")
 
+    plan = [
+        (sector, symbol)
+        for sector in selected
+        for symbol in PSX_SECTOR_BASKETS[sector]
+    ]
     frames: list[pd.DataFrame] = []
     failures: list[str] = []
-    for index, sector in enumerate(selected):
-        symbol = PSX_SECTOR_TICKERS[sector]
+    for index, (sector, symbol) in enumerate(plan):
         try:
-            payload = fetch_psx_eod(
+            html = fetch_psx_historical(
                 symbol,
                 session=session,
                 timeout=timeout,
                 max_retries=max_retries,
                 sleep=sleep,
-                url_template=url_template,
+                url=url,
             )
-            frame = parse_psx_eod_payload(payload, sector=sector, symbol=symbol)
+            frame = parse_psx_historical_html(html, sector=sector, symbol=symbol)
             if frame.empty:
-                raise PsxPayloadError(f"{symbol}: payload contained no usable rows.")
+                raise PsxPayloadError(f"{symbol}: table contained no usable rows.")
             frames.append(frame)
-            LOGGER.info("Fetched %s via %s: %d session(s)", sector, symbol, len(frame))
+            LOGGER.info("Fetched %s constituent %s: %d session(s)", sector, symbol, len(frame))
         except PsxFetchError as exc:
             failures.append(f"{sector} ({symbol}): {exc}")
             LOGGER.warning("Skipping %s (%s): %s", sector, symbol, exc)
 
-        if delay and index < len(selected) - 1:
+        if delay and index < len(plan) - 1:
             sleep(delay)
 
     if not frames:
         raise PsxFetchError(
             "No PSX price rows were fetched. Check the endpoint, network access, "
-            "or the symbols in PSX_SECTOR_TICKERS."
+            "or the symbols in PSX_SECTOR_BASKETS."
         )
 
-    prices = (
-        pd.concat(frames, ignore_index=True)
-        .drop_duplicates(subset=["date", "sector"], keep="last")
-        .sort_values(["date", "sector"])
-        .reset_index(drop=True)
-    )
+    prices = aggregate_sector_baskets(pd.concat(frames, ignore_index=True))
     if output_path is not None:
         target = write_price_csv(prices, output_path)
-        LOGGER.info("Wrote %d price row(s) to %s", len(prices), target)
+        LOGGER.info(
+            "Wrote %d sector row(s) across %d sector(s) to %s",
+            len(prices),
+            prices["sector"].nunique(),
+            target,
+        )
     return prices, failures
 
 
@@ -673,7 +708,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fetch-prices",
         action="store_true",
-        help="Fetch PSX EOD prices for the sectors in PSX_SECTOR_TICKERS.",
+        help="Fetch PSX historical prices for the baskets in PSX_SECTOR_BASKETS.",
     )
     parser.add_argument(
         "--merge-nccpl-dir",

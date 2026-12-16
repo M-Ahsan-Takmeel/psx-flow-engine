@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pandas as pd
 import pytest
 import requests
 
-from src.config import COHORTS, PSX_SECTOR_TICKERS, TARGET_SECTORS
+from src.config import COHORTS, PSX_SECTOR_BASKETS, TARGET_SECTORS
 from src.fetch_real_data import (
     RAW_PRICE_HEADERS,
     PsxFetchError,
     PsxPayloadError,
-    fetch_psx_eod,
+    aggregate_sector_baskets,
+    fetch_psx_historical,
     fetch_sector_prices,
     merge_nccpl_exports,
-    parse_psx_eod_payload,
+    parse_psx_historical_html,
 )
 from src.nccpl_parser import read_nccpl_flows, read_psx_prices
 
@@ -26,6 +26,16 @@ FLOW_HEADER = (
     "Buy Value (PKR),Sell Value (PKR),Net Value (PKR)"
 )
 
+EXPECTED_BASKETS = {
+    "Commercial Banks": ["MEBL", "MCB", "UBL", "HBL", "BAHL"],
+    "Oil & Gas Exploration": ["OGDC", "PPL", "POL", "MARI"],
+    "Cement": ["LUCK", "DGKC", "MLCF", "FCCL", "CHCC"],
+    "Fertilizer": ["FFC", "EFERT", "FATIMA"],
+    "Technology & Communication": ["SYS", "TRG", "AIRLINK", "PTC"],
+    "Power Generation": ["HUBC", "LPL", "NCPL"],
+    "Oil & Gas Marketing": ["PSO", "APL", "WAFI", "SNGP"],
+}
+
 
 # ---------------------------------------------------------------------------
 # Fakes / helpers
@@ -33,15 +43,9 @@ FLOW_HEADER = (
 
 
 class FakeResponse:
-    def __init__(self, payload=None, *, status_code: int = 200, text: str | None = None):
+    def __init__(self, text: str = "", *, status_code: int = 200):
+        self.text = text
         self.status_code = status_code
-        self._payload = payload
-        self.text = text if text is not None else json.dumps(payload)
-
-    def json(self):
-        if isinstance(self._payload, Exception):
-            raise self._payload
-        return self._payload
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -49,37 +53,40 @@ class FakeResponse:
 
 
 class FakeSession:
+    """Maps ``POST /historical`` form symbols to fake responses."""
+
     def __init__(self, responses: dict[str, object]):
         self.responses = responses
-        self.calls: list[tuple[str, dict]] = []
+        self.calls: list[tuple[str, dict, dict, float]] = []
 
-    def get(self, url: str, **kwargs):
-        self.calls.append((url, kwargs))
-        response = self.responses[url]
+    def post(self, url: str, *, data=None, headers=None, timeout=None):
+        self.calls.append((url, data or {}, headers or {}, timeout))
+        symbol = (data or {}).get("symbol", "")
+        response = self.responses[symbol]
         if isinstance(response, Exception):
             raise response
         return response
 
 
-def _psx_rows(close: float = 100.0) -> list[dict]:
-    return [
-        {
-            "date": "2025-11-17",
-            "open": close + 1,
-            "high": close + 2,
-            "low": close,
-            "close": close + 1,
-            "volume": 1_100,
-        },
-        {
-            "date": "2025-11-14",
-            "open": close - 1,
-            "high": close + 1,
-            "low": close - 2,
-            "close": close,
-            "volume": 1_000,
-        },
-    ]
+def _historical_html(close: float = 100.0, volume: int = 1_000) -> str:
+    return f"""<!DOCTYPE html>
+<html><body>
+<table class="table table-striped">
+  <thead>
+    <tr><th>TIME</th><th>OPEN</th><th>HIGH</th><th>LOW</th><th>CLOSE</th><th>VOLUME</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Nov 17, 2025</td><td>{close + 1:g}</td><td>{close + 2:g}</td>
+      <td>{close:g}</td><td>{close + 1:g}</td><td>{volume + 100:,}</td>
+    </tr>
+    <tr>
+      <td>Nov 14, 2025</td><td>{close - 1:g}</td><td>{close + 1:g}</td>
+      <td>{close - 2:g}</td><td>{close:g}</td><td>{volume:,}</td>
+    </tr>
+  </tbody>
+</table>
+</body></html>"""
 
 
 def _write_flow_file(path: Path, rows: list[str]) -> Path:
@@ -88,19 +95,18 @@ def _write_flow_file(path: Path, rows: list[str]) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# PSX payload parsing
+# PSX historical table parsing
 # ---------------------------------------------------------------------------
 
 
-def test_sector_ticker_mapping_covers_every_target_sector():
-    assert set(PSX_SECTOR_TICKERS) == set(TARGET_SECTORS)
-    assert len(set(PSX_SECTOR_TICKERS.values())) == len(TARGET_SECTORS)
-    assert all(ticker.isupper() and ticker.isalnum() for ticker in PSX_SECTOR_TICKERS.values())
+def test_sector_baskets_match_requested_constituents():
+    assert PSX_SECTOR_BASKETS == EXPECTED_BASKETS
+    assert set(PSX_SECTOR_BASKETS) == set(TARGET_SECTORS)
 
 
-def test_parse_list_payload_calculates_turnover_and_sorts():
-    prices = parse_psx_eod_payload(
-        _psx_rows(), sector="Commercial Banks", symbol="HBL"
+def test_parse_historical_table_calculates_turnover_and_sorts():
+    prices = parse_psx_historical_html(
+        _historical_html(), sector="Commercial Banks", symbol="MEBL"
     )
 
     assert len(prices) == 2
@@ -109,67 +115,49 @@ def test_parse_list_payload_calculates_turnover_and_sorts():
         pd.Timestamp("2025-11-17"),
     ]
     assert set(prices["sector"]) == {"Commercial Banks"}
+    assert prices["volume"].tolist() == [1_000.0, 1_100.0]
     assert prices["total_traded_value_pkr"].tolist() == [100_000.0, 111_100.0]
 
 
-def test_parse_wrapped_payload_and_header_arrays():
-    wrapped = {
-        "status": 1,
-        "data": [
-            ["date", "open", "high", "low", "close", "volume"],
-            ["2025-11-14", "99", "101", "98", "100", "1,000"],
-            ["2025-11-17", "101", "102", "100", "101", "1,100"],
-        ],
-    }
+def test_parse_historical_table_handles_extra_columns_and_header_case():
+    html = """
+    <table>
+      <tr><th>Time</th><th>Open</th><th>High</th><th>Low</th><th>Close</th>
+          <th>Volume</th><th>Change</th></tr>
+      <tr><td>14-Nov-2025</td><td>99</td><td>101</td><td>98</td>
+          <td>100</td><td>1,000</td><td>+1.0</td></tr>
+    </table>
+    """
 
-    prices = parse_psx_eod_payload(wrapped, sector="Cement", symbol="LUCK")
+    prices = parse_psx_historical_html(html, sector="Cement", symbol="LUCK")
 
-    assert len(prices) == 2
+    assert len(prices) == 1
     assert prices.loc[0, "close"] == 100.0
-    assert prices.loc[1, "volume"] == 1_100.0
+    assert prices.loc[0, "total_traded_value_pkr"] == 100_000.0
 
 
-def test_parse_missing_ohlc_falls_back_to_close():
-    prices = parse_psx_eod_payload(
-        [{"date": "2025-11-14", "close": "1,234.50", "volume": "10"}],
-        sector="Fertilizer",
-        symbol="FFC",
-    )
-
-    assert prices.loc[0, "open"] == 1_234.5
-    assert prices.loc[0, "high"] == 1_234.5
-    assert prices.loc[0, "low"] == 1_234.5
-    assert prices.loc[0, "total_traded_value_pkr"] == 12_345.0
+def test_parse_historical_html_without_table_is_rejected():
+    with pytest.raises(PsxPayloadError, match="no PSX historical table"):
+        parse_psx_historical_html(
+            "<html><body>blocked</body></html>",
+            sector="Commercial Banks",
+            symbol="MEBL",
+        )
 
 
-def test_parse_epoch_millisecond_dates():
-    payload = [
-        {"t": 1_763_078_400_000, "c": 100.0, "v": 5},
-        {"t": 1_763_337_600_000, "c": 101.0, "v": 6},
-    ]
+def test_parse_historical_html_skips_rows_with_invalid_close():
+    html = """
+    <table>
+      <tr><th>TIME</th><th>OPEN</th><th>HIGH</th><th>LOW</th><th>CLOSE</th><th>VOLUME</th></tr>
+      <tr><td>Nov 14, 2025</td><td>99</td><td>101</td><td>98</td><td>100</td><td>1,000</td></tr>
+      <tr><td>Nov 17, 2025</td><td>-</td><td>-</td><td>-</td><td>-</td><td>0</td></tr>
+    </table>
+    """
 
-    prices = parse_psx_eod_payload(payload, sector="Power Generation", symbol="HUBC")
+    prices = parse_psx_historical_html(html, sector="Cement", symbol="LUCK")
 
+    assert len(prices) == 1
     assert prices.loc[0, "date"] == pd.Timestamp("2025-11-14")
-    assert prices.loc[1, "date"] == pd.Timestamp("2025-11-17")
-
-
-def test_parse_html_payload_is_rejected():
-    with pytest.raises(PsxPayloadError, match="HTML"):
-        parse_psx_eod_payload(
-            "<!DOCTYPE html><html><body>blocked</body></html>",
-            sector="Commercial Banks",
-            symbol="HBL",
-        )
-
-
-def test_parse_payload_without_close_is_rejected():
-    with pytest.raises(PsxPayloadError, match="date and close"):
-        parse_psx_eod_payload(
-            [{"date": "2025-11-14", "volume": 10}],
-            sector="Commercial Banks",
-            symbol="HBL",
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -177,32 +165,164 @@ def test_parse_payload_without_close_is_rejected():
 # ---------------------------------------------------------------------------
 
 
-def test_fetch_psx_eod_uses_browser_headers():
-    url = "https://dps.psx.com.pk/timeseries/eod/HBL"
-    session = FakeSession({url: FakeResponse(_psx_rows())})
+def test_fetch_psx_historical_posts_form_and_headers():
+    session = FakeSession({"MEBL": FakeResponse(_historical_html())})
 
-    payload = fetch_psx_eod("HBL", session=session, timeout=7.5, max_retries=0)
+    html = fetch_psx_historical("MEBL", session=session, timeout=7.5, max_retries=0)
 
-    assert payload == _psx_rows()
-    called_url, kwargs = session.calls[0]
-    assert called_url == url
-    assert kwargs["timeout"] == 7.5
-    assert "Mozilla/5.0" in kwargs["headers"]["User-Agent"]
-    assert kwargs["headers"]["Accept"].startswith("application/json")
+    assert "TIME" in html
+    url, data, headers, timeout = session.calls[0]
+    assert url == "https://dps.psx.com.pk/historical"
+    assert data == {"symbol": "MEBL"}
+    assert timeout == 7.5
+    assert headers["X-Requested-With"] == "XMLHttpRequest"
+    assert headers["Referer"] == "https://dps.psx.com.pk/historical"
+    assert "Mozilla/5.0" in headers["User-Agent"]
 
 
-def test_fetch_sector_prices_writes_documented_schema(tmp_path: Path):
-    base = "https://dps.psx.com.pk/timeseries/eod/"
-    session = FakeSession(
-        {
-            f"{base}HBL": FakeResponse(_psx_rows(100.0)),
-            f"{base}LUCK": FakeResponse(_psx_rows(200.0)),
-        }
+def test_fetch_psx_historical_raises_on_http_error():
+    session = FakeSession({"MEBL": FakeResponse("error", status_code=500)})
+
+    with pytest.raises(PsxFetchError, match="HTTP 500"):
+        fetch_psx_historical("MEBL", session=session, max_retries=0)
+
+
+# ---------------------------------------------------------------------------
+# Sector basket aggregation
+# ---------------------------------------------------------------------------
+
+
+def test_aggregate_sector_baskets_turnover_weights_and_base_1000():
+    constituents = pd.DataFrame(
+        [
+            {
+                "date": "2025-11-14",
+                "sector": "Commercial Banks",
+                "open": 90,
+                "high": 100,
+                "low": 80,
+                "close": 100,
+                "volume": 10,
+                "total_traded_value_pkr": 1_000,
+            },
+            {
+                "date": "2025-11-14",
+                "sector": "Commercial Banks",
+                "open": 180,
+                "high": 220,
+                "low": 170,
+                "close": 200,
+                "volume": 5,
+                "total_traded_value_pkr": 1_000,
+            },
+            {
+                "date": "2025-11-17",
+                "sector": "Commercial Banks",
+                "open": 100,
+                "high": 110,
+                "low": 90,
+                "close": 110,
+                "volume": 10,
+                "total_traded_value_pkr": 1_100,
+            },
+            {
+                "date": "2025-11-17",
+                "sector": "Commercial Banks",
+                "open": 200,
+                "high": 240,
+                "low": 190,
+                "close": 220,
+                "volume": 10,
+                "total_traded_value_pkr": 2_200,
+            },
+            {
+                "date": "2025-11-14",
+                "sector": "Cement",
+                "open": 190,
+                "high": 210,
+                "low": 180,
+                "close": 200,
+                "volume": 10,
+                "total_traded_value_pkr": 2_000,
+            },
+            {
+                "date": "2025-11-17",
+                "sector": "Cement",
+                "open": 200,
+                "high": 230,
+                "low": 190,
+                "close": 220,
+                "volume": 10,
+                "total_traded_value_pkr": 2_200,
+            },
+        ]
     )
+
+    prices = aggregate_sector_baskets(constituents)
+
+    banks = prices[prices["sector"] == "Commercial Banks"].reset_index(drop=True)
+    cement = prices[prices["sector"] == "Cement"].reset_index(drop=True)
+
+    assert banks.loc[0, "close"] == pytest.approx(1_000.0)
+    assert banks.loc[0, "open"] == pytest.approx(900.0)
+    assert banks.loc[0, "high"] == pytest.approx(1_066.6667)
+    assert banks.loc[0, "low"] == pytest.approx(833.3333)
+    assert banks.loc[0, "volume"] == 15
+    assert banks.loc[0, "total_traded_value_pkr"] == 2_000
+    assert banks.loc[1, "close"] == pytest.approx(1_222.2222)
+    assert banks.loc[1, "volume"] == 20
+    assert banks.loc[1, "total_traded_value_pkr"] == 3_300
+
+    assert cement.loc[0, "close"] == pytest.approx(1_000.0)
+    assert cement.loc[1, "close"] == pytest.approx(1_100.0)
+
+
+def test_aggregate_sector_baskets_uses_equal_weights_when_turnover_is_zero():
+    constituents = pd.DataFrame(
+        [
+            {
+                "date": "2025-11-14",
+                "sector": "Cement",
+                "open": 100,
+                "high": 110,
+                "low": 80,
+                "close": 100,
+                "volume": 0,
+                "total_traded_value_pkr": 0,
+            },
+            {
+                "date": "2025-11-14",
+                "sector": "Cement",
+                "open": 200,
+                "high": 210,
+                "low": 180,
+                "close": 200,
+                "volume": 0,
+                "total_traded_value_pkr": 0,
+            },
+        ]
+    )
+
+    prices = aggregate_sector_baskets(constituents)
+
+    assert len(prices) == 1
+    assert prices.loc[0, "close"] == pytest.approx(1_000.0)
+    assert prices.loc[0, "open"] == pytest.approx(1_000.0)
+    assert prices.loc[0, "volume"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Basket fetch integration (fake session, no live internet)
+# ---------------------------------------------------------------------------
+
+
+def test_fetch_sector_prices_uses_basket_and_writes_documented_schema(tmp_path: Path):
+    basket = PSX_SECTOR_BASKETS["Commercial Banks"]
+    session = FakeSession({symbol: FakeResponse(_historical_html()) for symbol in basket})
     sleeps: list[float] = []
 
     prices, failures = fetch_sector_prices(
-        sectors=["Commercial Banks", "Cement"],
+        sectors=["Commercial Banks"],
         output_path=tmp_path / "psx_sector_prices.csv",
         session=session,
         delay=1.5,
@@ -211,29 +331,37 @@ def test_fetch_sector_prices_writes_documented_schema(tmp_path: Path):
     )
 
     assert failures == []
-    assert sleeps == [1.5]
-    assert set(prices["sector"]) == {"Commercial Banks", "Cement"}
+    assert len(session.calls) == len(basket)
+    assert sleeps == [1.5] * (len(basket) - 1)
+    assert len(prices) == 2
+
+    first, second = prices.iloc[0], prices.iloc[1]
+    assert first["close"] == pytest.approx(1_000.0)
+    assert first["volume"] == len(basket) * 1_000
+    assert first["total_traded_value_pkr"] == len(basket) * 100_000
+    assert second["close"] == pytest.approx(1_010.0)
+    assert second["volume"] == len(basket) * 1_100
+    assert second["total_traded_value_pkr"] == pytest.approx(len(basket) * 111_100)
 
     target = tmp_path / "psx_sector_prices.csv"
     assert target.exists()
     assert target.read_text(encoding="utf-8").splitlines()[0] == ",".join(RAW_PRICE_HEADERS)
 
     parsed = read_psx_prices(target)
-    assert len(parsed) == 4
-    assert set(parsed["sector"]) == {"Commercial Banks", "Cement"}
+    assert len(parsed) == 2
+    assert set(parsed["sector"]) == {"Commercial Banks"}
 
 
-def test_fetch_sector_prices_skips_failed_symbol(tmp_path: Path):
-    base = "https://dps.psx.com.pk/timeseries/eod/"
-    session = FakeSession(
-        {
-            f"{base}HBL": requests.ConnectionError("network down"),
-            f"{base}LUCK": FakeResponse(_psx_rows(200.0)),
-        }
-    )
+def test_fetch_sector_prices_skips_failed_constituent(tmp_path: Path):
+    basket = PSX_SECTOR_BASKETS["Commercial Banks"]
+    responses: dict[str, object] = {
+        symbol: FakeResponse(_historical_html()) for symbol in basket[1:]
+    }
+    responses[basket[0]] = requests.ConnectionError("network down")
+    session = FakeSession(responses)
 
     prices, failures = fetch_sector_prices(
-        sectors=["Commercial Banks", "Cement"],
+        sectors=["Commercial Banks"],
         output_path=tmp_path / "prices.csv",
         session=session,
         delay=0,
@@ -242,27 +370,35 @@ def test_fetch_sector_prices_skips_failed_symbol(tmp_path: Path):
     )
 
     assert len(failures) == 1
-    assert "Commercial Banks" in failures[0]
-    assert set(prices["sector"]) == {"Cement"}
+    assert basket[0] in failures[0]
+    assert len(prices) == 2
+    assert prices.iloc[0]["volume"] == (len(basket) - 1) * 1_000
+    assert prices.iloc[0]["total_traded_value_pkr"] == (len(basket) - 1) * 100_000
 
 
-def test_fetch_sector_prices_raises_when_all_symbols_fail(tmp_path: Path):
-    base = "https://dps.psx.com.pk/timeseries/eod/"
+def test_fetch_sector_prices_raises_when_all_constituents_fail(tmp_path: Path):
+    basket = PSX_SECTOR_BASKETS["Commercial Banks"]
     session = FakeSession(
-        {
-            f"{base}HBL": requests.ConnectionError("down"),
-            f"{base}LUCK": requests.ConnectionError("down"),
-        }
+        {symbol: requests.ConnectionError("down") for symbol in basket}
     )
 
     with pytest.raises(PsxFetchError, match="No PSX price rows"):
         fetch_sector_prices(
-            sectors=["Commercial Banks", "Cement"],
+            sectors=["Commercial Banks"],
             output_path=tmp_path / "prices.csv",
             session=session,
             delay=0,
             max_retries=0,
             sleep=lambda _: None,
+        )
+
+
+def test_fetch_sector_prices_rejects_unknown_sector(tmp_path: Path):
+    with pytest.raises(ValueError, match="Unknown sector"):
+        fetch_sector_prices(
+            sectors=["Shipping"],
+            output_path=tmp_path / "prices.csv",
+            session=FakeSession({}),
         )
 
 

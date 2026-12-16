@@ -73,8 +73,9 @@ TARGET_SECTORS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # Real-data fetcher (PSX data portal)
 # ---------------------------------------------------------------------------
-# PSX's data portal serves a per-symbol end-of-day timeseries as JSON.
-PSX_EOD_URL_TEMPLATE: str = "https://dps.psx.com.pk/timeseries/eod/{symbol}"
+# The data portal's historical page returns an HTML table in response to a
+# form POST containing the symbol.
+PSX_HISTORICAL_URL: str = "https://dps.psx.com.pk/historical"
 PSX_USER_AGENT: str = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
@@ -83,18 +84,19 @@ PSX_REQUEST_DELAY_SECONDS: float = 1.0
 PSX_REQUEST_TIMEOUT_SECONDS: float = 30.0
 PSX_MAX_RETRIES: int = 2
 
-# Liquid representative ticker for every tracked sector.  The fetcher queries
-# ``PSX_EOD_URL_TEMPLATE`` once per sector, so change these symbols to track a
-# different constituent without touching the pipeline.  Keys must match
-# ``TARGET_SECTORS`` exactly and values must be upper-case PSX symbols.
-PSX_SECTOR_TICKERS: dict[str, str] = {
-    "Commercial Banks": "HBL",
-    "Oil & Gas Exploration": "OGDC",
-    "Cement": "LUCK",
-    "Fertilizer": "FFC",
-    "Technology & Communication": "SYS",
-    "Power Generation": "HUBC",
-    "Oil & Gas Marketing": "PSO",
+# Liquid constituent basket for every tracked sector.  The fetcher posts once
+# per symbol, then builds a turnover-weighted sector index from the basket.
+# Keys must match ``TARGET_SECTORS`` exactly and values must be upper-case PSX
+# symbols.  Edit a basket to add/remove constituents without touching the
+# pipeline.
+PSX_SECTOR_BASKETS: dict[str, list[str]] = {
+    "Commercial Banks": ["MEBL", "MCB", "UBL", "HBL", "BAHL"],
+    "Oil & Gas Exploration": ["OGDC", "PPL", "POL", "MARI"],
+    "Cement": ["LUCK", "DGKC", "MLCF", "FCCL", "CHCC"],
+    "Fertilizer": ["FFC", "EFERT", "FATIMA"],
+    "Technology & Communication": ["SYS", "TRG", "AIRLINK", "PTC"],
+    "Power Generation": ["HUBC", "LPL", "NCPL"],
+    "Oil & Gas Marketing": ["PSO", "APL", "WAFI", "SNGP"],
 }
 
 # ---------------------------------------------------------------------------
@@ -132,19 +134,23 @@ def _validate_config() -> None:
     if len(set(TARGET_SECTORS)) != len(TARGET_SECTORS):
         raise ValueError("TARGET_SECTORS contains duplicate names.")
 
-    if set(PSX_SECTOR_TICKERS) != set(TARGET_SECTORS):
-        raise ValueError("PSX_SECTOR_TICKERS must cover exactly TARGET_SECTORS.")
+    if set(PSX_SECTOR_BASKETS) != set(TARGET_SECTORS):
+        raise ValueError("PSX_SECTOR_BASKETS must cover exactly TARGET_SECTORS.")
     invalid_tickers = [
         ticker
-        for ticker in PSX_SECTOR_TICKERS.values()
+        for basket in PSX_SECTOR_BASKETS.values()
+        for ticker in basket
         if not ticker or ticker != ticker.upper() or not ticker.isalnum()
     ]
     if invalid_tickers:
         raise ValueError(
-            f"PSX_SECTOR_TICKERS must be upper-case alphanumeric symbols: {invalid_tickers}."
+            f"PSX_SECTOR_BASKETS must contain upper-case alphanumeric symbols: "
+            f"{invalid_tickers}."
         )
-    if len(set(PSX_SECTOR_TICKERS.values())) != len(PSX_SECTOR_TICKERS):
-        raise ValueError("PSX_SECTOR_TICKERS contains duplicate symbols.")
+    if any(not basket for basket in PSX_SECTOR_BASKETS.values()):
+        raise ValueError("Every PSX_SECTOR_BASKETS entry must contain at least one symbol.")
+    if any(len(set(basket)) != len(basket) for basket in PSX_SECTOR_BASKETS.values()):
+        raise ValueError("PSX_SECTOR_BASKETS contains a duplicate symbol within a basket.")
     if PSX_REQUEST_DELAY_SECONDS < 0:
         raise ValueError("PSX_REQUEST_DELAY_SECONDS must be non-negative.")
     if PSX_REQUEST_TIMEOUT_SECONDS <= 0:
