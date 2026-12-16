@@ -185,9 +185,17 @@ client types and sector aliases through `src/nccpl_parser.py`, tags
 step.
 
 Useful flags: `--sectors`, `--prices-out`, `--flows-out`, `--delay`,
-`--timeout` and `--log-level`. Both jobs are covered by offline tests (fake
-HTTP session and local FIPI/LIPI fixtures); pytest never touches the live PSX
-endpoint.
+`--timeout`, `--proxy` and `--log-level`. Both jobs are covered by offline
+tests (fake HTTP session and local FIPI/LIPI fixtures); pytest never touches the
+live PSX endpoint.
+
+**If `--fetch-prices` fails with HTTP 403.** The portal's WAF rejects POST/AJAX
+requests to `/historical` and `/timeseries/...` from some networks and regions
+(GET pages still return 200, and even a real browser on the page receives 403).
+Route the fetch through an allowed egress with `--proxy URL` (or set
+`PSX_PROXY` in `src/config.py`, or the standard `HTTPS_PROXY`/`HTTP_PROXY`
+environment variables). The command reports a specific 403 hint when every
+constituent is blocked.
 
 ### Real data inputs (`src/nccpl_parser.py`)
 

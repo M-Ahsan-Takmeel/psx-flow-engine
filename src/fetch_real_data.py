@@ -9,7 +9,9 @@ Two independent jobs live here, both driven from the command line:
     ``data/raw/psx_sector_prices.csv`` in the schema documented in
     ``README.md``.  Requests use browser headers, a polite delay and bounded
     retries; a failed symbol is logged and skipped so one bad constituent
-    cannot abort the whole run.
+    cannot abort the whole run.  ``--proxy`` (or the standard ``HTTPS_PROXY``
+    environment variable) routes requests through a proxy when the portal's
+    WAF rejects the current network with HTTP 403.
 
 ``--merge-nccpl-dir``
     Read every FIPI/LIPI CSV/XLSX file in a folder, canonicalise the columns,
@@ -44,6 +46,7 @@ from src.config import (
     COHORTS,
     PSX_HISTORICAL_URL,
     PSX_MAX_RETRIES,
+    PSX_PROXY,
     PSX_REQUEST_DELAY_SECONDS,
     PSX_REQUEST_TIMEOUT_SECONDS,
     PSX_SECTOR_BASKETS,
@@ -301,6 +304,7 @@ def fetch_psx_historical(
     max_retries: int = PSX_MAX_RETRIES,
     sleep: Any = time.sleep,
     url: str = PSX_HISTORICAL_URL,
+    proxy: str | None = None,
 ) -> str:
     """POST one symbol to ``/historical`` and return the HTML history table."""
     client = session if session is not None else requests
@@ -309,12 +313,17 @@ def fetch_psx_historical(
         "X-Requested-With": "XMLHttpRequest",
         "Referer": PSX_HISTORICAL_URL,
     }
+    proxies = {"http": proxy, "https": proxy} if proxy else None
 
     last_error: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
             response = client.post(
-                url, data={"symbol": symbol}, headers=headers, timeout=timeout
+                url,
+                data={"symbol": symbol},
+                headers=headers,
+                timeout=timeout,
+                proxies=proxies,
             )
         except requests.RequestException as exc:
             last_error = exc
@@ -328,6 +337,13 @@ def fetch_psx_historical(
             last_error = PsxFetchError(f"HTTP {status}")
             sleep(min(2**attempt, 5))
             continue
+        if status == 403:
+            raise PsxFetchError(
+                f"{symbol}: PSX returned HTTP 403 (access denied). The PSX data "
+                "portal blocks automated/POST requests from some networks or "
+                "regions. Retry via --proxy / PSX_PROXY / HTTPS_PROXY or from "
+                "an allowed network."
+            )
         if status >= 400:
             raise PsxFetchError(f"{symbol}: PSX returned HTTP {status}.")
 
@@ -441,6 +457,7 @@ def fetch_sector_prices(
     max_retries: int = PSX_MAX_RETRIES,
     sleep: Any = time.sleep,
     url: str = PSX_HISTORICAL_URL,
+    proxy: str | None = None,
 ) -> tuple[pd.DataFrame, list[str]]:
     """Fetch every sector basket and write the aggregated price CSV.
 
@@ -469,6 +486,7 @@ def fetch_sector_prices(
                 max_retries=max_retries,
                 sleep=sleep,
                 url=url,
+                proxy=proxy,
             )
             frame = parse_psx_historical_html(html, sector=sector, symbol=symbol)
             if frame.empty:
@@ -483,9 +501,17 @@ def fetch_sector_prices(
             sleep(delay)
 
     if not frames:
+        blocked = any("HTTP 403" in failure for failure in failures)
+        hint = (
+            " PSX returned HTTP 403 for every constituent; this network appears "
+            "to be blocked. Retry via --proxy or the HTTPS_PROXY environment "
+            "variable."
+            if blocked
+            else ""
+        )
         raise PsxFetchError(
             "No PSX price rows were fetched. Check the endpoint, network access, "
-            "or the symbols in PSX_SECTOR_BASKETS."
+            f"or the symbols in PSX_SECTOR_BASKETS.{hint}"
         )
 
     prices = aggregate_sector_baskets(pd.concat(frames, ignore_index=True))
@@ -749,6 +775,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Per-request timeout in seconds (default: {PSX_REQUEST_TIMEOUT_SECONDS}).",
     )
     parser.add_argument(
+        "--proxy",
+        default=PSX_PROXY,
+        metavar="URL",
+        help=(
+            "Optional HTTP(S) proxy for PSX requests, e.g. "
+            "http://user:pass@host:8080. Standard HTTPS_PROXY/HTTP_PROXY "
+            "environment variables are honoured when omitted."
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -773,6 +809,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output_path=args.prices_out,
                 delay=args.delay,
                 timeout=args.timeout,
+                proxy=args.proxy,
             )
             print(
                 f"prices: {len(prices)} row(s), {prices['sector'].nunique()} sector(s) "

@@ -57,10 +57,10 @@ class FakeSession:
 
     def __init__(self, responses: dict[str, object]):
         self.responses = responses
-        self.calls: list[tuple[str, dict, dict, float]] = []
+        self.calls: list[tuple[str, dict, dict, float, dict | None]] = []
 
-    def post(self, url: str, *, data=None, headers=None, timeout=None):
-        self.calls.append((url, data or {}, headers or {}, timeout))
+    def post(self, url: str, *, data=None, headers=None, timeout=None, proxies=None):
+        self.calls.append((url, data or {}, headers or {}, timeout, proxies))
         symbol = (data or {}).get("symbol", "")
         response = self.responses[symbol]
         if isinstance(response, Exception):
@@ -171,13 +171,30 @@ def test_fetch_psx_historical_posts_form_and_headers():
     html = fetch_psx_historical("MEBL", session=session, timeout=7.5, max_retries=0)
 
     assert "TIME" in html
-    url, data, headers, timeout = session.calls[0]
+    url, data, headers, timeout, proxies = session.calls[0]
     assert url == "https://dps.psx.com.pk/historical"
     assert data == {"symbol": "MEBL"}
     assert timeout == 7.5
+    assert proxies is None
     assert headers["X-Requested-With"] == "XMLHttpRequest"
     assert headers["Referer"] == "https://dps.psx.com.pk/historical"
     assert "Mozilla/5.0" in headers["User-Agent"]
+
+
+def test_fetch_psx_historical_forwards_proxy():
+    session = FakeSession({"MEBL": FakeResponse(_historical_html())})
+    proxy = "http://proxy.internal:8080"
+
+    fetch_psx_historical("MEBL", session=session, max_retries=0, proxy=proxy)
+
+    assert session.calls[0][4] == {"http": proxy, "https": proxy}
+
+
+def test_fetch_psx_historical_explains_http_403():
+    session = FakeSession({"MEBL": FakeResponse("", status_code=403)})
+
+    with pytest.raises(PsxFetchError, match="403.*proxy"):
+        fetch_psx_historical("MEBL", session=session, max_retries=0)
 
 
 def test_fetch_psx_historical_raises_on_http_error():
@@ -391,6 +408,25 @@ def test_fetch_sector_prices_raises_when_all_constituents_fail(tmp_path: Path):
             max_retries=0,
             sleep=lambda _: None,
         )
+
+
+def test_fetch_sector_prices_forwards_proxy_and_flags_blocked_network(tmp_path: Path):
+    basket = PSX_SECTOR_BASKETS["Commercial Banks"]
+    session = FakeSession({symbol: FakeResponse("", status_code=403) for symbol in basket})
+    proxy = "http://proxy.internal:8080"
+
+    with pytest.raises(PsxFetchError, match="HTTP 403.*--proxy"):
+        fetch_sector_prices(
+            sectors=["Commercial Banks"],
+            output_path=tmp_path / "prices.csv",
+            session=session,
+            delay=0,
+            max_retries=0,
+            sleep=lambda _: None,
+            proxy=proxy,
+        )
+
+    assert {call[4]["https"] for call in session.calls} == {proxy}
 
 
 def test_fetch_sector_prices_rejects_unknown_sector(tmp_path: Path):

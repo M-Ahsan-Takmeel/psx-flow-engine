@@ -84,6 +84,13 @@ PSX_REQUEST_DELAY_SECONDS: float = 1.0
 PSX_REQUEST_TIMEOUT_SECONDS: float = 30.0
 PSX_MAX_RETRIES: int = 2
 
+# Optional HTTP(S) proxy for PSX requests, e.g. ``http://user:pass@host:8080``.
+# ``None`` uses direct connections; ``requests`` still honours the standard
+# ``HTTPS_PROXY`` / ``HTTP_PROXY`` environment variables unless overridden by
+# the CLI ``--proxy`` flag.  Useful when the data portal's WAF returns HTTP 403
+# to POST requests from the current network/region.
+PSX_PROXY: str | None = None
+
 # Liquid constituent basket for every tracked sector.  The fetcher posts once
 # per symbol, then builds a turnover-weighted sector index from the basket.
 # Keys must match ``TARGET_SECTORS`` exactly and values must be upper-case PSX
