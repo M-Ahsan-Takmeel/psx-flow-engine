@@ -9,9 +9,15 @@ Two independent jobs live here, both driven from the command line:
     ``data/raw/psx_sector_prices.csv`` in the schema documented in
     ``README.md``.  Requests use browser headers, a polite delay and bounded
     retries; a failed symbol is logged and skipped so one bad constituent
-    cannot abort the whole run.  ``--proxy`` (or the standard ``HTTPS_PROXY``
-    environment variable) routes requests through a proxy when the portal's
-    WAF rejects the current network with HTTP 403.
+    cannot abort the whole run.
+
+    Since 2026-09-24 the portal rejects data requests without an ``X-Req-Id``
+    request token.  The token is embedded in every HTML page as
+    ``window.__ps._k``; this module fetches it once per run, sends it on every
+    historical POST, and refreshes it once if a request is rejected with HTTP
+    403.  ``--proxy`` (or the standard ``HTTPS_PROXY`` environment variable)
+    routes both the token fetch and the data requests through a proxy, keeping
+    them on the same egress IP.
 
 ``--merge-nccpl-dir``
     Read every FIPI/LIPI CSV/XLSX file in a folder, canonicalise the columns,
@@ -30,6 +36,7 @@ Examples
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import re
 import time
@@ -46,10 +53,12 @@ from src.config import (
     COHORTS,
     PSX_HISTORICAL_URL,
     PSX_MAX_RETRIES,
+    PSX_PORTAL_URL,
     PSX_PROXY,
     PSX_REQUEST_DELAY_SECONDS,
     PSX_REQUEST_TIMEOUT_SECONDS,
     PSX_SECTOR_BASKETS,
+    PSX_TOKEN_HEADER,
     PSX_USER_AGENT,
     RAW_DATA_DIR,
     TARGET_SECTORS,
@@ -271,6 +280,7 @@ def parse_psx_historical_html(
         {
             "date": _parse_date_series(frame[date_col]),
             "sector": sector,
+            "symbol": symbol,
             "open": _to_numeric(frame[open_col]) if open_col else close,
             "high": _to_numeric(frame[high_col]) if high_col else close,
             "low": _to_numeric(frame[low_col]) if low_col else close,
@@ -288,7 +298,7 @@ def parse_psx_historical_html(
         .drop_duplicates(subset=["date"], keep="last")
         .reset_index(drop=True)
     )
-    return out[PRICE_COLUMNS]
+    return out[[*PRICE_COLUMNS, "symbol"]]
 
 
 # ---------------------------------------------------------------------------
@@ -296,27 +306,150 @@ def parse_psx_historical_html(
 # ---------------------------------------------------------------------------
 
 
-def fetch_psx_historical(
-    symbol: str,
+# ``window.__ps`` is a flat JSON object on every PSX HTML page.  The regex is
+# deliberately non-greedy: it stops at the first ``}`` followed by ``;`` or
+# ``</script>``, which is how the portal emits it.
+_PS_TOKEN_PATTERN = re.compile(
+    r"window\.__ps\s*=\s*(\{.*?\})\s*(?:;|</script>)",
+    re.DOTALL,
+)
+_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,}$")
+
+
+def extract_psx_token(html: str) -> str | None:
+    """Return ``window.__ps._k`` from a PSX page, or ``None`` if absent.
+
+    The portal embeds its request token in every HTML page, for example::
+
+        window.__ps = {"lc":"en","tz":"Asia/Karachi","_k":"...","rv":"1"};
+
+    The value is sent as the ``X-Req-Id`` header on data requests.  A missing
+    or malformed token returns ``None`` rather than raising, so the caller can
+    fall back to a tokenless request or report an actionable error.
+    """
+    if not html:
+        return None
+    match = _PS_TOKEN_PATTERN.search(str(html))
+    if match is None:
+        return None
+    try:
+        payload = json.loads(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    token = payload.get("_k") if isinstance(payload, dict) else None
+    if not isinstance(token, str) or _TOKEN_PATTERN.fullmatch(token) is None:
+        return None
+    return token
+
+
+def fetch_psx_token(
     *,
     session: Any | None = None,
     timeout: float = PSX_REQUEST_TIMEOUT_SECONDS,
     max_retries: int = PSX_MAX_RETRIES,
     sleep: Any = time.sleep,
-    url: str = PSX_HISTORICAL_URL,
+    portal_url: str = PSX_PORTAL_URL,
     proxy: str | None = None,
-) -> str:
-    """POST one symbol to ``/historical`` and return the HTML history table."""
+) -> str | None:
+    """Fetch a PSX ``X-Req-Id`` token from the data portal's home page.
+
+    The token fetch is a plain page load (no ``X-Requested-With`` header) and
+    uses the same session, proxy and timeout as the subsequent data requests,
+    because PSX may bind the token to the client IP.  Returns ``None`` when the
+    page cannot be fetched or does not contain a token; callers can then either
+    continue without the header or surface a clearer error.
+    """
     client = session if session is not None else requests
     headers = {
         "User-Agent": PSX_USER_AGENT,
-        "X-Requested-With": "XMLHttpRequest",
-        "Referer": PSX_HISTORICAL_URL,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": portal_url,
     }
     proxies = {"http": proxy, "https": proxy} if proxy else None
 
-    last_error: Exception | None = None
     for attempt in range(max_retries + 1):
+        try:
+            response = client.get(
+                portal_url,
+                headers=headers,
+                timeout=timeout,
+                proxies=proxies,
+            )
+        except requests.RequestException as exc:
+            if attempt < max_retries:
+                sleep(min(2**attempt, 5))
+                continue
+            LOGGER.warning("Could not fetch PSX request token: %s", exc)
+            return None
+
+        status = int(getattr(response, "status_code", 200))
+        if status in _RETRYABLE_STATUS and attempt < max_retries:
+            sleep(min(2**attempt, 5))
+            continue
+        if status != 200:
+            LOGGER.warning(
+                "Could not fetch PSX request token from %s: HTTP %s",
+                portal_url,
+                status,
+            )
+            return None
+
+        token = extract_psx_token(getattr(response, "text", ""))
+        if token is None:
+            LOGGER.warning(
+                "PSX token page did not contain a valid window.__ps._k token."
+            )
+        return token
+
+    return None
+
+
+def fetch_psx_historical(
+    symbol: str,
+    *,
+    session: Any | None = None,
+    token: str | None = None,
+    timeout: float = PSX_REQUEST_TIMEOUT_SECONDS,
+    max_retries: int = PSX_MAX_RETRIES,
+    sleep: Any = time.sleep,
+    url: str = PSX_HISTORICAL_URL,
+    portal_url: str = PSX_PORTAL_URL,
+    proxy: str | None = None,
+) -> str:
+    """POST one symbol to ``/historical`` and return the HTML history table.
+
+    A request token is obtained automatically when *token* is omitted.  If the
+    portal answers HTTP 403, the token is refreshed once and the POST is
+    retried before failing; this covers the roughly five-minute token rotation
+    without turning a normal expiry into a user-visible error.
+    """
+    client = session if session is not None else requests
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+
+    active_token = token
+    if active_token is None:
+        active_token = fetch_psx_token(
+            session=client,
+            timeout=timeout,
+            max_retries=max_retries,
+            sleep=sleep,
+            portal_url=portal_url,
+            proxy=proxy,
+        )
+
+    auth_retry_used = False
+    last_error: Exception | None = None
+    attempt = 0
+    while attempt <= max_retries:
+        headers = {
+            "User-Agent": PSX_USER_AGENT,
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": url,
+        }
+        if active_token:
+            headers[PSX_TOKEN_HEADER] = active_token
+
         try:
             response = client.post(
                 url,
@@ -329,20 +462,44 @@ def fetch_psx_historical(
             last_error = exc
             if attempt < max_retries:
                 sleep(min(2**attempt, 5))
+                attempt += 1
                 continue
             break
 
         status = int(getattr(response, "status_code", 200))
+        if status == 403 and not auth_retry_used:
+            auth_retry_used = True
+            refreshed = fetch_psx_token(
+                session=client,
+                timeout=timeout,
+                max_retries=max_retries,
+                sleep=sleep,
+                portal_url=portal_url,
+                proxy=proxy,
+            )
+            if refreshed is None:
+                raise PsxFetchError(
+                    f"{symbol}: PSX returned HTTP 403 and a fresh "
+                    f"{PSX_TOKEN_HEADER} request token could not be obtained. "
+                    "Retry in a minute; if the problem persists, route both the "
+                    "token page and the data requests through --proxy / "
+                    "PSX_PROXY / HTTPS_PROXY."
+                )
+            active_token = refreshed
+            continue
+
         if status in _RETRYABLE_STATUS and attempt < max_retries:
             last_error = PsxFetchError(f"HTTP {status}")
             sleep(min(2**attempt, 5))
+            attempt += 1
             continue
         if status == 403:
             raise PsxFetchError(
-                f"{symbol}: PSX returned HTTP 403 (access denied). The PSX data "
-                "portal blocks automated/POST requests from some networks or "
-                "regions. Retry via --proxy / PSX_PROXY / HTTPS_PROXY or from "
-                "an allowed network."
+                f"{symbol}: PSX returned HTTP 403 (access denied) after "
+                f"refreshing the {PSX_TOKEN_HEADER} request token. The token may "
+                "be bound to a different egress IP, or the portal may be "
+                "rate-limiting this network. Wait a minute and retry, or use "
+                "--proxy / PSX_PROXY / HTTPS_PROXY."
             )
         if status >= 400:
             raise PsxFetchError(f"{symbol}: PSX returned HTTP {status}.")
@@ -356,32 +513,50 @@ def fetch_psx_historical(
 
 
 def aggregate_sector_baskets(constituent_prices: pd.DataFrame) -> pd.DataFrame:
-    """Build turnover-weighted sector indices from constituent rows.
+    """Build chain-linked, turnover-weighted sector indices from constituents.
 
-    Volume and turnover are summed per ``(date, sector)``.  OHLC fields are
-    weighted by each constituent's ``total_traded_value_pkr`` (falling back to
-    equal weights when every constituent has zero turnover), then scaled so
-    each sector's first close is ``1000.0``.
+    A simple daily weighted average of price levels is not a valid index: when
+    turnover shifts between a high-priced and a low-priced constituent, the
+    average level jumps even if every constituent is flat.  This function
+    instead chains daily constituent returns:
+
+    - each constituent's daily OHLC ratios are measured against its own
+      previous close;
+    - ratios are weighted by the constituent's previous-session turnover
+      (falling back to the current session, then equal weights);
+    - the sector index is compounded from its first close of ``1000.0``.
+
+    Volume and turnover are still summed per ``(date, sector)``.  Rows for a
+    constituent without a previous close are excluded from that date's return
+    and the remaining weights are renormalised.
     """
     if constituent_prices.empty:
         return _empty_prices()
 
-    missing = [column for column in PRICE_COLUMNS if column not in constituent_prices.columns]
+    required = [*PRICE_COLUMNS, "symbol"]
+    missing = [column for column in required if column not in constituent_prices.columns]
     if missing:
         raise ValueError(f"Constituent prices are missing columns: {missing}.")
 
-    frame = constituent_prices[PRICE_COLUMNS].copy()
+    frame = constituent_prices[required].copy()
     frame["date"] = pd.to_datetime(frame["date"])
-    frame = frame.dropna(subset=["date", "sector", "close"])
+    for field in PRICE_COLUMNS[2:]:
+        frame[field] = pd.to_numeric(frame[field], errors="coerce")
+    frame = frame.dropna(subset=["date", "sector", "symbol", "close"])
     if frame.empty:
         return _empty_prices()
 
-    frame["volume"] = pd.to_numeric(frame["volume"], errors="coerce").fillna(0.0)
-    frame["total_traded_value_pkr"] = pd.to_numeric(
-        frame["total_traded_value_pkr"], errors="coerce"
-    )
+    frame["volume"] = frame["volume"].fillna(0.0)
     frame["total_traded_value_pkr"] = frame["total_traded_value_pkr"].fillna(
         frame["close"] * frame["volume"]
+    )
+    for field in ("open", "high", "low"):
+        frame[field] = frame[field].fillna(frame["close"])
+
+    frame = (
+        frame.sort_values(["sector", "symbol", "date"])
+        .drop_duplicates(subset=["date", "sector", "symbol"], keep="last")
+        .reset_index(drop=True)
     )
 
     weight = frame["total_traded_value_pkr"].where(
@@ -390,38 +565,116 @@ def aggregate_sector_baskets(constituent_prices: pd.DataFrame) -> pd.DataFrame:
     )
     frame["_weight"] = weight.where(weight > 0, 0.0)
     keys = ["date", "sector"]
-    frame["_weight_sum"] = frame.groupby(keys)["_weight"].transform("sum")
+    symbol_keys = ["sector", "symbol"]
+
+    # Previous close and previous-session turnover for each constituent.
+    frame["_prev_close"] = frame.groupby(symbol_keys, sort=False)["close"].shift(1)
+    frame["_prev_weight"] = frame.groupby(symbol_keys, sort=False)["_weight"].shift(1)
+    frame["_return_weight"] = (
+        frame["_prev_weight"]
+        .where(frame["_prev_weight"] > 0, frame["_weight"])
+        .fillna(0.0)
+    )
+    valid_return = frame["_prev_close"].notna() & (frame["_prev_close"] > 0)
+    frame["_valid_return"] = valid_return
+
+    raw_weight_sum = (
+        frame["_return_weight"]
+        .where(valid_return, 0.0)
+        .groupby([frame["date"], frame["sector"]])
+        .transform("sum")
+    )
+    frame["_effective_weight"] = frame["_return_weight"].where(valid_return, 0.0)
+    # If every constituent has zero turnover, fall back to equal weights.
+    frame["_effective_weight"] = frame["_effective_weight"].where(
+        raw_weight_sum > 0, 1.0
+    ).where(valid_return, 0.0)
+
     for field in ("open", "high", "low", "close"):
-        weighted = frame[field] * frame["_weight"]
-        frame[f"_{field}_weighted"] = weighted.groupby(
+        ratio = frame[field] / frame["_prev_close"]
+        contribution = (ratio * frame["_effective_weight"]).fillna(0.0)
+        frame[f"_{field}_ratio_weighted"] = contribution.groupby(
             [frame["date"], frame["sector"]]
         ).transform("sum")
-        frame[f"_{field}_simple"] = frame.groupby(keys)[field].transform("mean")
+
+    frame["_ratio_weight_sum"] = frame.groupby(keys)["_effective_weight"].transform(
+        "sum"
+    )
+
+    # First-date base values use current-session turnover, or equal weights.
+    frame["_current_weight_sum"] = frame.groupby(keys)["_weight"].transform("sum")
+    frame["_base_weight"] = frame["_weight"].where(
+        frame["_current_weight_sum"] > 0, 1.0
+    )
+    frame["_base_weight_sum"] = frame.groupby(keys)["_base_weight"].transform("sum")
+    for field in ("open", "high", "low", "close"):
+        contribution = frame[field] * frame["_base_weight"]
+        frame[f"_{field}_base_weighted"] = contribution.groupby(
+            [frame["date"], frame["sector"]]
+        ).transform("sum")
 
     spec: dict[str, tuple[str, str]] = {
         "volume": ("volume", "sum"),
         "total_traded_value_pkr": ("total_traded_value_pkr", "sum"),
-        "_weight_sum": ("_weight_sum", "first"),
+        "_ratio_weight_sum": ("_ratio_weight_sum", "first"),
+        "_base_weight_sum": ("_base_weight_sum", "first"),
     }
     for field in ("open", "high", "low", "close"):
-        spec[f"_{field}_weighted"] = (f"_{field}_weighted", "first")
-        spec[f"_{field}_simple"] = (f"_{field}_simple", "first")
+        spec[f"_{field}_ratio_weighted"] = (f"_{field}_ratio_weighted", "first")
+        spec[f"_{field}_base_weighted"] = (f"_{field}_base_weighted", "first")
 
     grouped = frame.groupby(keys, as_index=False).agg(**spec)
-    for field in ("open", "high", "low", "close"):
-        weighted = grouped[f"_{field}_weighted"] / grouped["_weight_sum"]
-        grouped[field] = weighted.where(
-            grouped["_weight_sum"] > 0, grouped[f"_{field}_simple"]
-        )
 
-    grouped = grouped.sort_values(["sector", "date"]).reset_index(drop=True)
-    base = grouped.groupby("sector")["close"].transform("first")
-    scale = (1000.0 / base).where(base.notna() & (base > 0), 1.0)
-    for field in ("open", "high", "low", "close"):
-        grouped[field] = grouped[field] * scale
+    records: list[dict[str, Any]] = []
+    for sector, sector_frame in grouped.groupby("sector", sort=False):
+        sector_frame = sector_frame.sort_values("date").reset_index(drop=True)
+        previous_close: float | None = None
+        for _, row in sector_frame.iterrows():
+            if previous_close is None:
+                base_close = row["_close_base_weighted"] / row["_base_weight_sum"]
+                if not pd.notna(base_close) or base_close <= 0:
+                    base_close = 1.0
+                scale = 1000.0 / base_close
+                values = {
+                    field: (
+                        row[f"_{field}_base_weighted"]
+                        / row["_base_weight_sum"]
+                        * scale
+                    )
+                    for field in ("open", "high", "low")
+                }
+                values["close"] = 1000.0
+            elif row["_ratio_weight_sum"] > 0:
+                values = {
+                    field: (
+                        previous_close
+                        * row[f"_{field}_ratio_weighted"]
+                        / row["_ratio_weight_sum"]
+                    )
+                    for field in ("open", "high", "low", "close")
+                }
+            else:
+                # No constituent had a usable previous close (for example the
+                # first session after a long suspension): carry the level.
+                values = {field: previous_close for field in ("open", "high", "low", "close")}
+
+            records.append(
+                {
+                    "date": row["date"],
+                    "sector": sector,
+                    "open": values["open"],
+                    "high": values["high"],
+                    "low": values["low"],
+                    "close": values["close"],
+                    "volume": row["volume"],
+                    "total_traded_value_pkr": row["total_traded_value_pkr"],
+                }
+            )
+            previous_close = values["close"]
 
     return (
-        grouped.sort_values(["date", "sector"])[PRICE_COLUMNS]
+        pd.DataFrame.from_records(records, columns=PRICE_COLUMNS)
+        .sort_values(["date", "sector"])
         .reset_index(drop=True)
     )
 
@@ -457,10 +710,13 @@ def fetch_sector_prices(
     max_retries: int = PSX_MAX_RETRIES,
     sleep: Any = time.sleep,
     url: str = PSX_HISTORICAL_URL,
+    portal_url: str = PSX_PORTAL_URL,
     proxy: str | None = None,
 ) -> tuple[pd.DataFrame, list[str]]:
     """Fetch every sector basket and write the aggregated price CSV.
 
+    One request token is fetched before the basket loop and reused for every
+    constituent, which keeps the extra page load to a single request per run.
     Returns ``(prices, failures)``.  Individual symbols that fail are logged
     and skipped; :class:`PsxFetchError` is raised only when no constituent
     returns usable rows.
@@ -475,6 +731,17 @@ def fetch_sector_prices(
         for sector in selected
         for symbol in PSX_SECTOR_BASKETS[sector]
     ]
+    token = fetch_psx_token(
+        session=session,
+        timeout=timeout,
+        max_retries=max_retries,
+        sleep=sleep,
+        portal_url=portal_url,
+        proxy=proxy,
+    )
+    if token is not None:
+        LOGGER.debug("Obtained PSX request token for this run.")
+
     frames: list[pd.DataFrame] = []
     failures: list[str] = []
     for index, (sector, symbol) in enumerate(plan):
@@ -482,10 +749,12 @@ def fetch_sector_prices(
             html = fetch_psx_historical(
                 symbol,
                 session=session,
+                token=token,
                 timeout=timeout,
                 max_retries=max_retries,
                 sleep=sleep,
                 url=url,
+                portal_url=portal_url,
                 proxy=proxy,
             )
             frame = parse_psx_historical_html(html, sector=sector, symbol=symbol)
@@ -503,9 +772,10 @@ def fetch_sector_prices(
     if not frames:
         blocked = any("HTTP 403" in failure for failure in failures)
         hint = (
-            " PSX returned HTTP 403 for every constituent; this network appears "
-            "to be blocked. Retry via --proxy or the HTTPS_PROXY environment "
-            "variable."
+            " PSX returned HTTP 403 for every constituent; the X-Req-Id request "
+            "token was rejected or the network is being rate-limited. Wait a "
+            "minute and retry, or use --proxy / PSX_PROXY / HTTPS_PROXY so the "
+            "token page and data requests share one egress IP."
             if blocked
             else ""
         )

@@ -8,13 +8,21 @@ import pandas as pd
 import pytest
 import requests
 
-from src.config import COHORTS, PSX_SECTOR_BASKETS, TARGET_SECTORS
+from src.config import (
+    COHORTS,
+    PSX_PORTAL_URL,
+    PSX_SECTOR_BASKETS,
+    PSX_TOKEN_HEADER,
+    TARGET_SECTORS,
+)
 from src.fetch_real_data import (
     RAW_PRICE_HEADERS,
     PsxFetchError,
     PsxPayloadError,
     aggregate_sector_baskets,
+    extract_psx_token,
     fetch_psx_historical,
+    fetch_psx_token,
     fetch_sector_prices,
     merge_nccpl_exports,
     parse_psx_historical_html,
@@ -52,17 +60,58 @@ class FakeResponse:
             raise requests.HTTPError(f"HTTP {self.status_code}")
 
 
-class FakeSession:
-    """Maps ``POST /historical`` form symbols to fake responses."""
+TOKEN_ONE = "TEST_TOKEN_one_abcdefghijklmnopqrstuvwxyz0123456789"
+TOKEN_TWO = "TEST_TOKEN_two_abcdefghijklmnopqrstuvwxyz0123456789"
 
-    def __init__(self, responses: dict[str, object]):
+
+def _token_html(token: str = TOKEN_ONE) -> str:
+    return (
+        "<html><head><script>"
+        'window.__ps = {"lc":"en","tz":"Asia/Karachi",'
+        f'"_k":"{token}","rv":"1"}};'
+        "</script></head><body></body></html>"
+    )
+
+
+class FakeSession:
+    """Maps ``POST /historical`` form symbols to fake responses.
+
+    ``get`` serves the portal page containing the request token.  Both
+    ``token_html`` and per-symbol post responses may be lists, so tests can
+    simulate token rotation and a 403 followed by a successful retry.
+    """
+
+    def __init__(
+        self,
+        responses: dict[str, object],
+        *,
+        token_html: str | list[str] = _token_html(),
+        token_status: int = 200,
+    ):
         self.responses = responses
+        self.token_pages = (
+            list(token_html) if isinstance(token_html, list) else [token_html]
+        )
+        self.token_status = token_status
         self.calls: list[tuple[str, dict, dict, float, dict | None]] = []
+        self.get_calls: list[tuple[str, dict, float, dict | None]] = []
+
+    def get(self, url: str, *, headers=None, timeout=None, proxies=None):
+        self.get_calls.append((url, headers or {}, timeout, proxies))
+        if len(self.token_pages) > 1:
+            page = self.token_pages.pop(0)
+        else:
+            page = self.token_pages[0]
+        if isinstance(page, Exception):
+            raise page
+        return FakeResponse(page, status_code=self.token_status)
 
     def post(self, url: str, *, data=None, headers=None, timeout=None, proxies=None):
         self.calls.append((url, data or {}, headers or {}, timeout, proxies))
         symbol = (data or {}).get("symbol", "")
         response = self.responses[symbol]
+        if isinstance(response, list):
+            response = response.pop(0)
         if isinstance(response, Exception):
             raise response
         return response
@@ -115,6 +164,7 @@ def test_parse_historical_table_calculates_turnover_and_sorts():
         pd.Timestamp("2025-11-17"),
     ]
     assert set(prices["sector"]) == {"Commercial Banks"}
+    assert set(prices["symbol"]) == {"MEBL"}
     assert prices["volume"].tolist() == [1_000.0, 1_100.0]
     assert prices["total_traded_value_pkr"].tolist() == [100_000.0, 111_100.0]
 
@@ -165,6 +215,45 @@ def test_parse_historical_html_skips_rows_with_invalid_close():
 # ---------------------------------------------------------------------------
 
 
+def test_extract_psx_token_from_page():
+    assert extract_psx_token(_token_html(TOKEN_ONE)) == TOKEN_ONE
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "",
+        "<html><body>no token here</body></html>",
+        '<script>window.__ps = {"lc":"en"};</script>',
+        '<script>window.__ps = {_k: broken};</script>',
+        '<script>window.__ps = {"_k":"too-short"};</script>',
+    ],
+)
+def test_extract_psx_token_rejects_missing_or_malformed(html):
+    assert extract_psx_token(html) is None
+
+
+def test_fetch_psx_token_loads_portal_page_and_forwards_proxy():
+    session = FakeSession({}, token_html=_token_html(TOKEN_ONE))
+    proxy = "http://proxy.internal:8080"
+
+    token = fetch_psx_token(session=session, timeout=9, max_retries=0, proxy=proxy)
+
+    assert token == TOKEN_ONE
+    url, headers, timeout, proxies = session.get_calls[0]
+    assert url == PSX_PORTAL_URL
+    assert timeout == 9
+    assert proxies == {"http": proxy, "https": proxy}
+    assert "X-Requested-With" not in headers
+    assert "Mozilla/5.0" in headers["User-Agent"]
+
+
+def test_fetch_psx_token_returns_none_for_page_without_token():
+    session = FakeSession({}, token_html="<html><body>maintenance</body></html>")
+
+    assert fetch_psx_token(session=session, max_retries=0) is None
+
+
 def test_fetch_psx_historical_posts_form_and_headers():
     session = FakeSession({"MEBL": FakeResponse(_historical_html())})
 
@@ -178,7 +267,40 @@ def test_fetch_psx_historical_posts_form_and_headers():
     assert proxies is None
     assert headers["X-Requested-With"] == "XMLHttpRequest"
     assert headers["Referer"] == "https://dps.psx.com.pk/historical"
+    assert headers[PSX_TOKEN_HEADER] == TOKEN_ONE
     assert "Mozilla/5.0" in headers["User-Agent"]
+    assert session.get_calls[0][0] == PSX_PORTAL_URL
+
+
+def test_fetch_psx_historical_refreshes_token_after_403():
+    session = FakeSession(
+        {
+            "MEBL": [
+                FakeResponse("", status_code=403),
+                FakeResponse(_historical_html()),
+            ]
+        },
+        token_html=[_token_html(TOKEN_ONE), _token_html(TOKEN_TWO)],
+    )
+
+    html = fetch_psx_historical("MEBL", session=session, max_retries=0)
+
+    assert "TIME" in html
+    assert len(session.calls) == 2
+    assert session.calls[0][2][PSX_TOKEN_HEADER] == TOKEN_ONE
+    assert session.calls[1][2][PSX_TOKEN_HEADER] == TOKEN_TWO
+    assert len(session.get_calls) == 2
+
+
+def test_fetch_psx_historical_sends_no_token_header_when_page_lacks_one():
+    session = FakeSession(
+        {"MEBL": FakeResponse(_historical_html())},
+        token_html="<html><body>no token</body></html>",
+    )
+
+    fetch_psx_historical("MEBL", session=session, max_retries=0)
+
+    assert PSX_TOKEN_HEADER not in session.calls[0][2]
 
 
 def test_fetch_psx_historical_forwards_proxy():
@@ -215,6 +337,7 @@ def test_aggregate_sector_baskets_turnover_weights_and_base_1000():
             {
                 "date": "2025-11-14",
                 "sector": "Commercial Banks",
+                "symbol": "AAA",
                 "open": 90,
                 "high": 100,
                 "low": 80,
@@ -225,6 +348,7 @@ def test_aggregate_sector_baskets_turnover_weights_and_base_1000():
             {
                 "date": "2025-11-14",
                 "sector": "Commercial Banks",
+                "symbol": "BBB",
                 "open": 180,
                 "high": 220,
                 "low": 170,
@@ -235,6 +359,7 @@ def test_aggregate_sector_baskets_turnover_weights_and_base_1000():
             {
                 "date": "2025-11-17",
                 "sector": "Commercial Banks",
+                "symbol": "AAA",
                 "open": 100,
                 "high": 110,
                 "low": 90,
@@ -245,6 +370,7 @@ def test_aggregate_sector_baskets_turnover_weights_and_base_1000():
             {
                 "date": "2025-11-17",
                 "sector": "Commercial Banks",
+                "symbol": "BBB",
                 "open": 200,
                 "high": 240,
                 "low": 190,
@@ -255,6 +381,7 @@ def test_aggregate_sector_baskets_turnover_weights_and_base_1000():
             {
                 "date": "2025-11-14",
                 "sector": "Cement",
+                "symbol": "CCC",
                 "open": 190,
                 "high": 210,
                 "low": 180,
@@ -265,6 +392,7 @@ def test_aggregate_sector_baskets_turnover_weights_and_base_1000():
             {
                 "date": "2025-11-17",
                 "sector": "Cement",
+                "symbol": "CCC",
                 "open": 200,
                 "high": 230,
                 "low": 190,
@@ -286,7 +414,12 @@ def test_aggregate_sector_baskets_turnover_weights_and_base_1000():
     assert banks.loc[0, "low"] == pytest.approx(833.3333)
     assert banks.loc[0, "volume"] == 15
     assert banks.loc[0, "total_traded_value_pkr"] == 2_000
-    assert banks.loc[1, "close"] == pytest.approx(1_222.2222)
+    # Both constituents rose 10% on the second day, so the chain-linked index
+    # rises 10% regardless of how turnover shifted between them.
+    assert banks.loc[1, "close"] == pytest.approx(1_100.0)
+    assert banks.loc[1, "open"] == pytest.approx(1_000.0)
+    assert banks.loc[1, "high"] == pytest.approx(1_150.0)
+    assert banks.loc[1, "low"] == pytest.approx(925.0)
     assert banks.loc[1, "volume"] == 20
     assert banks.loc[1, "total_traded_value_pkr"] == 3_300
 
@@ -300,6 +433,7 @@ def test_aggregate_sector_baskets_uses_equal_weights_when_turnover_is_zero():
             {
                 "date": "2025-11-14",
                 "sector": "Cement",
+                "symbol": "AAA",
                 "open": 100,
                 "high": 110,
                 "low": 80,
@@ -310,6 +444,7 @@ def test_aggregate_sector_baskets_uses_equal_weights_when_turnover_is_zero():
             {
                 "date": "2025-11-14",
                 "sector": "Cement",
+                "symbol": "BBB",
                 "open": 200,
                 "high": 210,
                 "low": 180,
@@ -326,6 +461,85 @@ def test_aggregate_sector_baskets_uses_equal_weights_when_turnover_is_zero():
     assert prices.loc[0, "close"] == pytest.approx(1_000.0)
     assert prices.loc[0, "open"] == pytest.approx(1_000.0)
     assert prices.loc[0, "volume"] == 0
+
+
+def test_aggregate_sector_baskets_chains_returns_across_turnover_weight_shift():
+    """Flat constituents cannot move the index just because turnover rotates."""
+    constituents = pd.DataFrame(
+        [
+            {
+                "date": "2025-11-14",
+                "sector": "Commercial Banks",
+                "symbol": "AAA",
+                "open": 100,
+                "high": 100,
+                "low": 100,
+                "close": 100,
+                "volume": 10,
+                "total_traded_value_pkr": 1_000,
+            },
+            {
+                "date": "2025-11-14",
+                "sector": "Commercial Banks",
+                "symbol": "BBB",
+                "open": 200,
+                "high": 200,
+                "low": 200,
+                "close": 200,
+                "volume": 5,
+                "total_traded_value_pkr": 1_000,
+            },
+            {
+                "date": "2025-11-17",
+                "sector": "Commercial Banks",
+                "symbol": "AAA",
+                "open": 100,
+                "high": 100,
+                "low": 100,
+                "close": 100,
+                "volume": 1,
+                "total_traded_value_pkr": 100,
+            },
+            {
+                "date": "2025-11-17",
+                "sector": "Commercial Banks",
+                "symbol": "BBB",
+                "open": 200,
+                "high": 200,
+                "low": 200,
+                "close": 200,
+                "volume": 100,
+                "total_traded_value_pkr": 20_000,
+            },
+        ]
+    )
+
+    prices = aggregate_sector_baskets(constituents)
+
+    assert prices["close"].tolist() == pytest.approx([1_000.0, 1_000.0])
+    assert prices["open"].tolist() == pytest.approx([1_000.0, 1_000.0])
+    assert prices["volume"].tolist() == [15.0, 101.0]
+    assert prices["total_traded_value_pkr"].tolist() == [2_000.0, 20_100.0]
+
+
+def test_aggregate_sector_baskets_requires_symbol_column():
+    constituents = pd.DataFrame(
+        [
+            {
+                "date": "2025-11-14",
+                "sector": "Cement",
+                "open": 100,
+                "high": 110,
+                "low": 90,
+                "close": 100,
+                "volume": 10,
+                "total_traded_value_pkr": 1_000,
+            }
+        ]
+    )
+
+    with pytest.raises(ValueError, match="symbol"):
+        aggregate_sector_baskets(constituents)
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +563,8 @@ def test_fetch_sector_prices_uses_basket_and_writes_documented_schema(tmp_path: 
 
     assert failures == []
     assert len(session.calls) == len(basket)
+    assert len(session.get_calls) == 1
+    assert all(call[2][PSX_TOKEN_HEADER] == TOKEN_ONE for call in session.calls)
     assert sleeps == [1.5] * (len(basket) - 1)
     assert len(prices) == 2
 

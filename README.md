@@ -2,26 +2,124 @@
 
 ![PSX Institutional Flow & Sector Rotation Matrix](output/psx_fipi_lipi_heatmap.png)
 
+![Python](https://img.shields.io/badge/python-3.13-blue)
+![Tests](https://img.shields.io/badge/tests-105%20passing-brightgreen)
 ![Data: synthetic demo](https://img.shields.io/badge/data-synthetic%20demo-orange)
 
 > **Chart provenance:** the heatmap above was generated with
-> `main.py --mode demo` using the synthetic price/flow generator. After fetching
-> or staging real exports, run `main.py --mode real` to regenerate it and update
-> this badge to `real`.
+> `main.py --mode demo` using the synthetic price/flow generator. After adding
+> real NCCPL exports, run `main.py --mode real` to regenerate it and update this
+> badge to `real`.
 
 Analytics engine for NCCPL participant-wise flow data on the Pakistan Stock
 Exchange (PSX): cohort-level positioning, sector rotation, forward-return
 regressions, and Hidden Markov market regimes.
 
+The project has two independent input paths:
+
+- **PSX prices** — fetched live from the public PSX Data Portal, with the
+  request-token handshake PSX has required since 24 September 2026.
+- **NCCPL flows** — staged from FIPI/LIPI exports downloaded from NCCPL.
+
+Once both inputs exist, `main.py --mode real` builds features, runs lead-lag
+inference and HMM regimes, and renders the publication heatmap.
+
+---
+
+## Table of contents
+
+- [Quick start](#quick-start)
+- [What this project answers](#what-this-project-answers)
+- [Status](#status)
+- [Environment](#environment)
+- [Project layout](#project-layout)
+- [Pipeline](#pipeline)
+- [Configuration](#configuration)
+- [Data sources](#data-sources)
+  - [PSX historical prices](#psx-historical-prices)
+  - [PSX request token (`X-Req-Id`)](#psx-request-token-x-req-id)
+  - [Sector baskets and aggregation](#sector-baskets-and-aggregation)
+  - [NCCPL FIPI/LIPI exports](#nccpl-fipilipi-exports)
+- [Raw file schemas](#raw-file-schemas)
+- [Feature layer](#feature-layer)
+- [Models](#models)
+- [Reporting](#reporting)
+- [Commands](#commands)
+- [Testing](#testing)
+- [Troubleshooting](#troubleshooting)
+- [Data provenance and limitations](#data-provenance-and-limitations)
+
+---
+
+## Quick start
+
+```bash
+# 1. Install pinned dependencies
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+
+# 2. Run the full synthetic demo (no network, no external files)
+.venv/bin/python main.py --mode demo
+
+# 3. Fetch real PSX sector prices (one request per constituent)
+.venv/bin/python -m src.fetch_real_data --fetch-prices
+
+# 4. Merge NCCPL FIPI/LIPI exports dropped into data/raw/nccpl/
+.venv/bin/python -m src.fetch_real_data --merge-nccpl-dir data/raw/nccpl
+
+# 5. Run the real pipeline once both inputs are present
+.venv/bin/python main.py --mode real
+
+# 6. Run the offline test suite
+.venv/bin/python -m pytest -q
+```
+
+The demo path is self-contained. The real path requires **both** a price file
+and a flow file; `main.py --mode real` prints a schema guide instead of a
+traceback when `data/raw/` is still empty.
+
+---
+
+## What this project answers
+
+- Which participant cohorts (foreign corporates, mutual funds, banks,
+  individuals, …) lead sector breakouts?
+- Which cohorts provide exit liquidity during distribution/exhaustion regimes?
+- How do cohort flow shocks relate to forward sector returns at 1/3/5/10
+  sessions?
+- Do flows Granger-cause returns, or is the relationship contemporaneous?
+- Which sectors are in accumulation, breakout/markup, or distribution regimes?
+
+The output is a single dark, publication-ready heatmap comparing 5-day forward
+return information coefficients with distribution-regime net flows, plus CSV
+matrices for further analysis.
+
+---
+
 ## Status
 
-**All steps complete** — environment/config, synthetic data generator, unified
-demo/real ingestion, a dedicated NCCPL/PSX real-data adapter, a PSX price
-fetcher plus NCCPL FIPI/LIPI merger, the zero-lookahead feature matrix,
+**All pipeline steps are implemented and tested** — environment/config,
+synthetic data generator, unified demo/real ingestion, a dedicated NCCPL/PSX
+real-data adapter, a PSX price fetcher with the current request-token
+handshake, the NCCPL FIPI/LIPI merger, the zero-lookahead feature matrix,
 lead-lag inference, 3-state HMM regimes, and the publication heatmap.
-`main.py --mode demo` runs the whole pipeline end to end; real exports drop into
-`data/raw/` (or are fetched with `src/fetch_real_data.py`) and run with
-`main.py --mode real`.
+
+| Component | State |
+| --- | --- |
+| Synthetic demo pipeline | Complete |
+| Real PSX price fetch | Complete; verified live against `dps.psx.com.pk` |
+| NCCPL FIPI/LIPI merge | Complete; requires user-downloaded exports |
+| Feature matrix / models / heatmap | Complete |
+| Offline test suite | 105 tests passing |
+
+Live price verification at the time of writing: `POST /historical` for `HBL`
+returned 2,480 daily rows from **2016-12-19 to 2026-12-18** (about ten years).
+The endpoint returns the symbol's full available history in one response, so
+there is no month-by-month loop. A full basket fetch produced **17,360 sector
+rows** (2,480 sessions × 7 sectors) with no nulls and every sector based at
+`1000.0` on its first date.
+
+---
 
 ## Environment
 
@@ -30,36 +128,39 @@ lead-lag inference, 3-state HMM regimes, and the publication heatmap.
 | OS / Python | Linux, Python 3.13.5 (`.venv`) |
 | CPU / RAM | 2 cores, 2.7 GB |
 | Disk | ~2 GB free after install |
+| Plot backend | Matplotlib `Agg` (headless) |
 
-All dependencies are pinned in [`requirements.txt`](requirements.txt). Setup:
+All direct dependencies are pinned in [`requirements.txt`](requirements.txt):
+NumPy, pandas, SciPy, statsmodels, hmmlearn, Matplotlib, seaborn, openpyxl,
+PyArrow, requests, BeautifulSoup, and pytest.
 
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-```
+Matplotlib runs headless, so figures use the `Agg` backend (set at import time
+in `src/visualize.py`).
 
-Matplotlib runs headless, so use the `Agg` backend when rendering figures
-(e.g. `matplotlib.use("Agg")`).
+---
 
-## Layout
+## Project layout
 
 ```text
 psx-flow-engine/
 ├── data/
-│   ├── raw/            # source NCCPL exports, untouched
-│   └── processed/      # validated tidy Parquet (one row per date/cohort/sector)
-├── output/             # generated figures, tables, model artifacts
+│   ├── raw/                 # source NCCPL exports and fetched PSX prices
+│   │   ├── nccpl/           # FIPI/LIPI staging folder (user-supplied)
+│   │   ├── nccpl_fipi_lipi.csv
+│   │   └── psx_sector_prices.csv
+│   └── processed/           # validated tidy Parquet (date/cohort/sector)
+├── output/                  # generated figures, CSV matrices, model artifacts
 ├── src/
 │   ├── __init__.py
-│   ├── config.py       # single source of truth for cohorts, sectors, constants
-│   ├── mock_data.py    # synthetic price/flow generator
-│   ├── ingest.py       # unified demo/real loaders + validation
-│   ├── nccpl_parser.py # real NCCPL/PSX adapter + alias mapping
-│   ├── fetch_real_data.py # PSX EOD fetcher + FIPI/LIPI merger
-│   ├── features.py     # flow shocks, controls, forward targets
-│   ├── models.py       # lead-lag OLS/IC/Granger + HMM regimes
-│   └── visualize.py    # two-panel dark heatmap (Agg backend)
-├── main.py             # argparse CLI: full pipeline, --mode demo|real
+│   ├── config.py            # single source of truth for cohorts/sectors/constants
+│   ├── mock_data.py         # synthetic price/flow generator
+│   ├── ingest.py            # unified demo/real loaders + validation
+│   ├── nccpl_parser.py      # real NCCPL/PSX adapter + alias mapping
+│   ├── fetch_real_data.py   # PSX fetcher + token handshake + FIPI/LIPI merger
+│   ├── features.py          # flow shocks, controls, forward targets
+│   ├── models.py            # lead-lag OLS/IC/Granger + HMM regimes
+│   └── visualize.py         # two-panel dark heatmap (Agg backend)
+├── main.py                  # argparse CLI: full pipeline, --mode demo|real
 ├── tests/
 │   ├── conftest.py
 │   ├── fixtures/
@@ -77,134 +178,220 @@ psx-flow-engine/
 └── README.md
 ```
 
-## Configuration (`src/config.py`)
+Generated Parquet files, the virtual environment, caches, and raw data are
+gitignored. The committed chart and `output/*.csv` matrices are tracked so the
+result renders directly on GitHub.
 
-- **`COHORTS`** — all 11 NCCPL participant cohorts.
-- **`DISPLAY_COHORTS`** — the 8 cohorts used as heatmap rows; excludes
-  Foreign Individuals, NBFCs, and Other Organizations.
-- **`REFERENCE_COHORT`** — `"Other Organizations"`, dropped from multivariate
-  regressions. Cohort net flows sum to approximately zero, so including all
-  11 cohorts plus an intercept would be exactly collinear.
-- **`REGRESSION_COHORTS`** — the remaining 10 cohorts, used as regressors.
-- **`TARGET_SECTORS`** — the 7 sectors tracked through the pipeline.
-- **Modelling constants** — 20-day turnover window, forward horizons of
-  1/3/5/10 days, a 3-state HMM, and seed 42.
-- Paths (`RAW_DATA_DIR`, `PROCESSED_DATA_DIR`, `OUTPUT_DIR`) resolve relative to
-  the repository, independent of the working directory.
+---
 
-A module-level `_validate_config()` fails fast if the cohort/sector sets or
-constants become inconsistent.
+## Pipeline
 
-## Data layer
-
-### Synthetic demo (`src/mock_data.py`)
-
-The generator is **price-first**: 750 business days (from 2023-01-02) are
-simulated for all 7 sectors, then cohort flows are derived from those paths so
-the behavioural effects are real signal, not labels.
-
-- Prices include a common market factor, volatility clustering, multi-day
-  sector markups, and occasional ±7.5% circuit-breaker lock days. Normal moves
-  are capped below the 7.4% circuit threshold; lock days have
-  `open == high == low == close`.
-- `Mutual Funds` and `Foreign Corporates` accumulate 2–5 sessions before
-  markups, which gives their flows predictive power for forward returns.
-- `Individuals` buy heavily during high-volatility exhaustion/top windows while
-  institutions distribute (retail exit liquidity).
-- `Broker Proprietary` and `Banks / DFIs` show a roughly 2× gross-flow spike in
-  the last five trading sessions of each month (CSF rollover week).
-
-Generated artifacts:
-
-- `data/processed/mock_prices.parquet` — 5,250 rows.
-- `data/processed/mock_flows.parquet` — 57,750 rows.
-
-### Loading (`src/ingest.py`)
-
-```python
-from src.ingest import load_data
-
-flows, prices = load_data("demo")   # auto-generates mock files if missing
-flows, prices = load_data("real")   # reads data/raw/**/*.csv|xlsx|xls
+```text
+NCCPL FIPI/LIPI exports ──┐
+                          ├──► ingest / validate ──► features ──► lead-lag OLS
+PSX historical prices ────┘                                      ├─► IC / Granger
+                                                                 ├─► 3-state HMM
+                                                                 └─► heatmap + CSV
 ```
 
-Flow schema (both modes):
+1. **Ingest** — `src.nccpl_parser` reads raw NCCPL/PSX exports from
+   `data/raw/`, maps client types and sectors, filters to equity, validates
+   schemas and the zero-sum identity, and returns tidy frames.
+2. **Features** — net flow per `(date, cohort, sector)`, 20-day rolling
+   turnover, trailing returns/volatility, and zero-lookahead forward targets.
+3. **Analytics** — cohort × sector flow matrices, HAC/Newey–West OLS,
+   Spearman IC, pairwise Granger causality, and a 3-state Gaussian HMM per
+   sector.
+4. **Report** — a single 300 dpi dark heatmap plus CSV matrices, written to
+   `output/`.
+
+Every stage is covered by pytest. The test suite proves the zero-lookahead
+timing by mutating day-*t* OHLC and confirming that forward targets for day *t*
+do not change.
+
+---
+
+## Configuration
+
+`src/config.py` is the single source of truth.
+
+### Cohorts
+
+- **`COHORTS`** — all 11 NCCPL participant cohorts.
+- **`DISPLAY_COHORTS`** — the 8 cohorts used as heatmap rows; excludes Foreign
+  Individuals, NBFCs, and Other Organizations.
+- **`REFERENCE_COHORT`** — `"Other Organizations"`, dropped from multivariate
+  regressions. Cohort net flows sum to approximately zero, so including all 11
+  cohorts plus an intercept would be exactly collinear.
+- **`REGRESSION_COHORTS`** — the remaining 10 cohorts, used as regressors.
+
+### Sectors and modelling
+
+- **`TARGET_SECTORS`** — the 7 sectors tracked through the pipeline.
+- **`PSX_SECTOR_BASKETS`** — liquid constituents used to build each sector
+  index. Keys must match `TARGET_SECTORS`; symbols must be upper-case PSX
+  tickers. Edit a basket without touching the pipeline.
+- **Modelling constants** — 20-day turnover window, forward horizons of
+  1/3/5/10 days, a 3-state HMM, and seed 42.
+
+### PSX network settings
+
+| Constant | Default | Purpose |
+| --- | --- | --- |
+| `PSX_HISTORICAL_URL` | `https://dps.psx.com.pk/historical` | Historical POST endpoint |
+| `PSX_PORTAL_URL` | `https://dps.psx.com.pk/` | Page that embeds the request token |
+| `PSX_TOKEN_HEADER` | `X-Req-Id` | Header PSX requires on data requests |
+| `PSX_USER_AGENT` | Chrome-like Linux UA | Browser identity for page/data requests |
+| `PSX_REQUEST_DELAY_SECONDS` | `1.0` | Polite delay between constituents |
+| `PSX_REQUEST_TIMEOUT_SECONDS` | `30.0` | Per-request timeout |
+| `PSX_MAX_RETRIES` | `2` | Bounded retries for transient failures |
+| `PSX_PROXY` | `None` | Optional HTTP(S) proxy for token + data requests |
+
+Paths (`RAW_DATA_DIR`, `PROCESSED_DATA_DIR`, `OUTPUT_DIR`) resolve relative to
+the repository, independent of the working directory. A module-level
+`_validate_config()` fails fast if cohort/sector sets, URLs, or constants
+become inconsistent.
+
+---
+
+## Data sources
+
+### PSX historical prices
+
+`src/fetch_real_data.py --fetch-prices` posts one form field per symbol:
+
+```text
+POST https://dps.psx.com.pk/historical
+Content-Type: application/x-www-form-urlencoded
+X-Requested-With: XMLHttpRequest
+X-Req-Id: <window.__ps._k>
+Referer: https://dps.psx.com.pk/historical
+
+symbol=HBL
+```
+
+The portal responds with an HTML table:
 
 | Column | Meaning |
 | --- | --- |
-| `date` | trading session |
-| `sector` | PSX sector |
-| `cohort` | one of the 11 NCCPL cohorts |
-| `buy_pkr` / `sell_pkr` | non-negative gross participant value |
-| `net_pkr` | `buy_pkr - sell_pkr` |
+| `DATE` (or `TIME`) | trading session |
+| `OPEN` | session open |
+| `HIGH` | session high |
+| `LOW` | session low |
+| `CLOSE` | session close |
+| `VOLUME` | shares traded |
 
-Price schema: `date, sector, open, high, low, close, volume,
-total_traded_value_pkr`.
+Parsing uses BeautifulSoup with the built-in `html.parser`; no `lxml` or extra
+C dependency is required. For each constituent row, turnover is
+`close * volume`.
 
-Real mode requires `date`, `sector`, `cohort`, `market_type` and flow values;
-column aliases such as `Trade Date`, `Client Category`, `Buy Value (PKR)` are
-normalised automatically. Rows are filtered to `market_type == "Equity"`
-(dropping T-Bill/Sukuk debt flows), and every `(date, sector)` group is asserted
-to satisfy `abs(sum(net_pkr)) < 1e-3`. Price files are optional; without one,
-an empty price frame is returned.
+Important behavior verified against the live portal:
 
-### Fetching real inputs (`src/fetch_real_data.py`)
+- **The response contains the symbol's full available history**, not just the
+  current month. Date parameters are not needed.
+- **One POST per symbol** is enough; the fetcher does not loop over months.
+- **Failed symbols are logged and skipped.** The command exits non-zero if any
+  constituent was skipped, but still writes the sectors that succeeded.
+- **The command fails only when no constituent returns usable rows.**
 
-Two commands move the project from demo data to real data:
+The 28 basket constituents produce 28 data POSTs. With the default one-second
+delay, a run typically takes about half a minute plus network time.
+
+### PSX request token (`X-Req-Id`)
+
+Since **24 September 2026**, the PSX Data Portal rejects data (XHR) requests
+with HTTP 403 unless they carry an `X-Req-Id` header. The value is embedded in
+every HTML page:
+
+```html
+<script>
+  window.__ps = {"lc":"en","tz":"Asia/Karachi","_k":"<token>","rv":"1"};
+</script>
+```
+
+The fetcher implements the handshake explicitly:
+
+1. `GET https://dps.psx.com.pk/` with a normal browser `User-Agent` and no
+   `X-Requested-With` header.
+2. Extract and validate `window.__ps._k`.
+3. Send the value as `X-Req-Id` on every `POST /historical`.
+4. If a POST returns **403**, fetch a fresh token once and retry the POST.
+5. If the refreshed request is also 403, raise an actionable error instead of
+   silently retrying forever.
+
+Tokens rotate roughly every five minutes. One token is fetched per run and
+reused across all constituents, which keeps the extra traffic to a single page
+load.
+
+**The token may be bound to the client IP.** The token page and the data POSTs
+therefore always use the same session, proxy, and egress. If you use
+`--proxy` or `HTTPS_PROXY`, both requests go through it.
+
+If the token page cannot be read, the fetcher falls back to sending the POST
+without the header and reports the resulting 403 with a token-specific hint.
+It never logs the token value.
+
+### Sector baskets and aggregation
+
+| Sector | Constituents |
+| --- | --- |
+| Commercial Banks | `MEBL`, `MCB`, `UBL`, `HBL`, `BAHL` |
+| Oil & Gas Exploration | `OGDC`, `PPL`, `POL`, `MARI` |
+| Cement | `LUCK`, `DGKC`, `MLCF`, `FCCL`, `CHCC` |
+| Fertilizer | `FFC`, `EFERT`, `FATIMA` |
+| Technology & Communication | `SYS`, `TRG`, `AIRLINK`, `PTC` |
+| Power Generation | `HUBC`, `LPL`, `NCPL` |
+| Oil & Gas Marketing | `PSO`, `APL`, `WAFI`, `SNGP` |
+
+The sector series is a **chain-linked, turnover-weighted index**, not a daily
+weighted average of price levels. Averaging price levels with changing weights
+would make a sector jump simply because turnover rotated from a high-priced
+constituent to a low-priced one, even when every constituent was flat.
+
+For each constituent and date:
+
+1. Compute daily OHLC ratios against that constituent's previous close.
+2. Weight each ratio by the constituent's **previous-session turnover**
+   (`close × volume`), falling back to current-session turnover and then to
+   equal weights. A constituent with no previous close is excluded for that
+   date and the remaining weights are renormalised.
+3. Compound the weighted close return from the sector's base close of
+   **1000.0**; derive open/high/low from the weighted open/high/low ratios
+   multiplied by the previous index close.
+
+Volume and turnover are summed per `(date, sector)`. Missing open/high/low
+fields fall back to close. The result is written to
+`data/raw/psx_sector_prices.csv` in the schema below.
+
+### NCCPL FIPI/LIPI exports
+
+Download participant-wise flow files from NCCPL and place them under
+`data/raw/nccpl/` (CSV, XLSX, XLS, or multi-sheet workbooks). Then run:
 
 ```bash
-# 1. PSX historical prices for each liquid sector basket
-.venv/bin/python -m src.fetch_real_data --fetch-prices
-
-# 2. Merge every FIPI/LIPI export in a staging folder
 .venv/bin/python -m src.fetch_real_data --merge-nccpl-dir data/raw/nccpl
 ```
 
-`--fetch-prices` POSTs each constituent to the PSX Data Portal historical page
-(`https://dps.psx.com.pk/historical`) with a browser `User-Agent`,
-`X-Requested-With: XMLHttpRequest`, the historical-page `Referer`, a 1-second
-delay between requests and two bounded retries. The response is an HTML table
-with `TIME/OPEN/HIGH/LOW/CLOSE/VOLUME` columns, parsed with BeautifulSoup's
-built-in `html.parser` (no `lxml` or extra C dependency required). Turnover is
-`close * volume` per constituent.
+The merger:
 
-The sector → basket map lives in `PSX_SECTOR_BASKETS` in `src/config.py` (for
-example `Commercial Banks → MEBL, MCB, UBL, HBL, BAHL`). Constituent rows are
-combined per `(date, sector)` by summing volume and turnover and computing
-turnover-weighted OHLC, then each sector is rebased to a close of `1000.0` on
-its first date. Failed symbols are logged and skipped, and the command only
-fails when no constituent returns usable rows. Output is
-`data/raw/psx_sector_prices.csv` in the schema below.
+1. Recursively discovers CSV/XLSX files (skipping its own output).
+2. Detects the real header row after any title/preamble lines.
+3. Maps sector and client-type aliases through `src/nccpl_parser.py`.
+4. Tags every row as `Market Type = Equity` and drops debt/T-Bill/Sukuk rows.
+5. Combines FIPI and LIPI on `(date, sector, cohort)`.
+6. Fills missing cohorts with zeros.
+7. Rebalances each `(date, sector)` block so all 11 cohorts net to zero.
+8. Writes `data/raw/nccpl_fipi_lipi.csv` and re-parses it as a final
+   validation step.
 
-`--merge-nccpl-dir` recursively reads every CSV/XLSX below the folder, maps
-client types and sector aliases through `src/nccpl_parser.py`, tags
-`Market Type = Equity`, drops debt/non-target rows, and merges FIPI + LIPI on
-`(date, sector, cohort)`. Missing cohorts are filled with zeros and each
-`(date, sector)` block is rebalanced so all 11 cohorts net to zero. The written
-`data/raw/nccpl_fipi_lipi.csv` is then re-parsed by the adapter as a validation
-step.
+Unmapped client types are **logged with row counts and skipped**, never
+silently dropped.
 
-Useful flags: `--sectors`, `--prices-out`, `--flows-out`, `--delay`,
-`--timeout`, `--proxy` and `--log-level`. Both jobs are covered by offline
-tests (fake HTTP session and local FIPI/LIPI fixtures); pytest never touches the
-live PSX endpoint.
+---
 
-**If `--fetch-prices` fails with HTTP 403.** The portal's WAF rejects POST/AJAX
-requests to `/historical` and `/timeseries/...` from some networks and regions
-(GET pages still return 200, and even a real browser on the page receives 403).
-Route the fetch through an allowed egress with `--proxy URL` (or set
-`PSX_PROXY` in `src/config.py`, or the standard `HTTPS_PROXY`/`HTTP_PROXY`
-environment variables). The command reports a specific 403 hint when every
-constituent is blocked.
+## Raw file schemas
 
-### Real data inputs (`src/nccpl_parser.py`)
-
-Drop exports into `data/raw/`; CSV, XLSX and multi-sheet workbooks are read
-recursively. Header rows are detected after any preamble/title lines, and
-`Trade Date` values may be ISO, day-first or Excel serial dates. `&`/`and`,
-slashes, case and extra whitespace are ignored during alias matching.
-
-#### `data/raw/nccpl_fipi_lipi.csv`
+### `data/raw/nccpl_fipi_lipi.csv`
 
 Exact expected headers (extra columns are ignored):
 
@@ -217,25 +404,23 @@ Trade Date,Sector,Client Type,Market Type,Buy Value (PKR),Sell Value (PKR),Net V
 14-11-2025,T-BILLS / SUKUK,MUTUAL FUNDS,Debt,8000000000,0,8000000000
 ```
 
-The rows above are abridged; every `(date, sector)` block must contain all eleven
-cohorts and net to zero.
+The rows above are abridged. Every `(date, sector)` block must contain all
+eleven cohorts and net to zero.
 
-- **`Sector`** is mapped to `TARGET_SECTORS`; raw names such as
-  `OIL & GAS EXPLORATION COMPANIES`, `POWER GENERATION & DISTRIBUTION` and
-  `OIL & GAS MARKETING COMPANIES` resolve to the canonical sectors. Rows in
-  other PSX sectors are reported and skipped.
-- **`Client Type`** is mapped to `COHORTS`; accepted raw forms include
+- **`Sector`** maps to `TARGET_SECTORS`; raw names such as
+  `OIL & GAS EXPLORATION COMPANIES`, `POWER GENERATION & DISTRIBUTION`, and
+  `OIL & GAS MARKETING COMPANIES` resolve to canonical sectors. Rows in other
+  PSX sectors are reported and skipped.
+- **`Client Type`** maps to `COHORTS`; accepted raw forms include
   `FOREIGN CORPORATES`, `OVERSEAS PAKISTANIS`, `MUTUAL FUNDS`, `BANKS / DFI`,
   `INSURANCE COMPANIES`, `COMPANIES`, `BROKER PROPRIETARY TRADING`,
-  `INDIVIDUALS`, `NBFC`, `OTHERS`. Unmapped client types are **logged with
-  their row counts and skipped** — never dropped silently.
+  `INDIVIDUALS`, `NBFC`, and `OTHERS`.
 - **`Market Type`** must be present. Equity/Ready/Cash rows are kept; anything
-  containing Debt, T-Bill, Sukuk, Bond or Money Market is discarded.
-- `Net Value (PKR)` is optional; when absent it is computed as
-  `Buy Value - Sell Value`. Every `(date, sector)` must net to zero across the
-  eleven cohorts.
+  containing Debt, T-Bill, Sukuk, Bond, or Money Market is discarded.
+- **`Net Value (PKR)`** is optional; when absent it is computed as
+  `Buy Value - Sell Value`.
 
-#### `data/raw/psx_sector_prices.csv`
+### `data/raw/psx_sector_prices.csv`
 
 Exact expected headers (`Market Type` is optional):
 
@@ -250,20 +435,23 @@ If `Sector` is absent, the adapter infers it from the filename (for example
 `commercial_banks.csv`). Missing `open/high/low` fall back to `close`; missing
 `Total Traded Value` falls back to `Volume × Close`.
 
-`main.py --mode real` checks `data/raw/` first and prints this schema (rather
-than a traceback) when the directory is still empty. Use `--raw-dir` to point at
-another directory. The parser can also be exercised directly:
+Inspect real inputs without running the full pipeline:
 
 ```bash
 .venv/bin/python -m src.nccpl_parser --raw-dir data/raw
 ```
 
-## Feature layer (`src/features.py`)
+`main.py --mode real` checks `data/raw/` first and prints this schema instead
+of a traceback when the directory is still empty. Use `--raw-dir` to point at
+another directory.
+
+---
+
+## Feature layer
 
 `python -m src.features` writes `data/processed/features.parquet`:
-55,440 rows (720 sessions × 7 sectors × 11 cohorts), 13 columns, no NaNs.
-
-### Features
+55,440 rows (720 sessions × 7 sectors × 11 cohorts), 13 columns, no NaNs, on
+the demo dataset.
 
 | Column | Definition |
 | --- | --- |
@@ -289,7 +477,9 @@ contains day-*t* price movement. Warm-up rows (first 20 sessions) and the
 suite proves the timing by mutating day-*t* OHLC and confirming every forward
 target on that date is unchanged.
 
-## Models (`src/models.py`)
+---
+
+## Models
 
 `python -m src.models` runs both analytics blocks and writes results to
 `output/` plus `data/processed/regimes.parquet`.
@@ -299,7 +489,7 @@ target on that date is unchanged.
 For each target sector, the design matrix contains `flow_shock` for the 10
 cohorts in `REGRESSION_COHORTS` (all except Other Organizations) plus
 `ret_lag_5d` and `is_csf_rollover_week`. OLS predicts `fwd_ret_5d` with
-**HAC / Newey-West** errors (`maxlags=5`) to handle overlapping forward returns.
+**HAC / Newey–West** errors (`maxlags=5`) to handle overlapping forward returns.
 
 - `ic_matrix` / `tstat_matrix` / `pval_matrix` / `granger_matrix` are
   8 × 7 (`DISPLAY_COHORTS` × `TARGET_SECTORS`).
@@ -311,9 +501,10 @@ cohorts in `REGRESSION_COHORTS` (all except Other Organizations) plus
 
 ### 3-state Gaussian HMM
 
-Each sector is fitted on standardised `[daily_return, realized_vol_10d,
-inst_flow_shock]` (`inst_flow_shock` = Mutual Funds + Foreign Corporates).
-Raw states are relabelled deterministically from emission means:
+Each sector is fitted on standardised
+`[daily_return, realized_vol_10d, inst_flow_shock]`
+(`inst_flow_shock` = Mutual Funds + Foreign Corporates). Raw states are
+relabelled deterministically from emission means:
 
 | Label | Rule |
 | --- | --- |
@@ -321,12 +512,14 @@ Raw states are relabelled deterministically from emission means:
 | `2` Distribution / Exhaustion | higher-volatility state of the remaining two |
 | `0` Accumulation | remaining low-volatility state |
 
-`exit_liquidity_matrix` is the mean `flow_shock` for every cohort conditional on
-regime 2 (11 cohorts × 7 sectors). On the demo data, Mutual Funds and Foreign
-Corporates show positive breakout ICs and Individuals show positive State-2
-buying.
+`exit_liquidity_matrix` is the mean `flow_shock` for every cohort conditional
+on regime 2 (11 cohorts × 7 sectors). On the demo data, Mutual Funds and
+Foreign Corporates show positive breakout ICs and Individuals show positive
+State-2 buying.
 
-## Reporting (`src/visualize.py` + `main.py`)
+---
+
+## Reporting
 
 `plot_linkedin_heatmap()` renders a single 16:9, 300 dpi PNG with a dark slate
 theme (`#0F172A` background, off-white text). It selects the `Agg` backend at
@@ -350,45 +543,176 @@ import time, so it works headless.
 
 `run_pipeline()` logs five stages (load → features → lead-lag → HMM →
 heatmap), saves every intermediate artifact, and returns the PNG path.
+
 `tests/test_pipeline.py` covers the end-to-end invariants: equity-only
 filtering, the cross-sectional zero-sum identity, zero-lookahead forward
 returns, reference-cohort removal preventing singular OLS, three distinct HMM
 states, and a non-empty PNG render.
 
-The committed `output/psx_fipi_lipi_heatmap.png` and `output/*.csv` matrices are
-tracked so the chart and result tables render directly on GitHub; generated
-Parquet files, `.venv/` and caches stay gitignored. The badge at the top records
-whether the committed chart is demo or real output.
-
-## Design pipeline
-
-1. **Ingest** — `src.nccpl_parser` reads raw NCCPL/PSX exports from
-   `data/raw/`, maps client types and sectors, filters to equity, validates
-   schemas and the zero-sum identity, and returns tidy frames for the pipeline.
-2. **Features** — net flow per (date, cohort, sector); 20-day rolling turnover;
-   forward returns at each horizon.
-3. **Analytics**
-   - Cohort × sector net-flow heatmaps over `DISPLAY_COHORTS` × `TARGET_SECTORS`.
-   - OLS regressions of forward returns on the 10 `REGRESSION_COHORTS`, with
-     HAC (Newey–West) standard errors.
-   - 3-state Gaussian HMM over market return, volatility, and turnover, fitted
-     with `RANDOM_SEED` for reproducibility.
-4. **Report** — a single dark 300 dpi heatmap comparing breakout leadership
-   (IC) with distribution-regime exit liquidity, written to `output/`; every
-   stage covered by pytest.
+---
 
 ## Commands
 
 ```bash
-.venv/bin/python main.py --mode demo  # full pipeline -> output/psx_fipi_lipi_heatmap.png
-.venv/bin/python main.py --mode real  # same, using data/raw exports
-.venv/bin/python -m src.fetch_real_data --fetch-prices  # PSX EOD -> data/raw
+# Full pipelines
+.venv/bin/python main.py --mode demo
+.venv/bin/python main.py --mode real
+
+# Real inputs
+.venv/bin/python -m src.fetch_real_data --fetch-prices
 .venv/bin/python -m src.fetch_real_data --merge-nccpl-dir data/raw/nccpl
-.venv/bin/python -m src.nccpl_parser --raw-dir data/raw  # inspect real exports
-.venv/bin/python -m src.mock_data     # (re)build synthetic Parquet files
-.venv/bin/python -m src.ingest        # load demo data and print shapes / zero-sum
-.venv/bin/python -m src.features      # build features.parquet + lookahead check
-.venv/bin/python -m src.models        # lead-lag matrices + HMM regimes
-.venv/bin/python -m pytest            # run tests
-.venv/bin/python -m pytest -q         # quiet
+.venv/bin/python -m src.fetch_real_data \
+    --fetch-prices --merge-nccpl-dir data/raw/nccpl
+
+# Inspect / rebuild individual stages
+.venv/bin/python -m src.nccpl_parser --raw-dir data/raw
+.venv/bin/python -m src.mock_data
+.venv/bin/python -m src.ingest
+.venv/bin/python -m src.features
+.venv/bin/python -m src.models
+
+# Tests
+.venv/bin/python -m pytest
+.venv/bin/python -m pytest -q
 ```
+
+### `fetch_real_data` flags
+
+| Flag | Purpose |
+| --- | --- |
+| `--fetch-prices` | Fetch PSX history for every basket constituent |
+| `--merge-nccpl-dir FOLDER` | Merge every FIPI/LIPI CSV/XLSX under `FOLDER` |
+| `--sectors S1 S2 ...` | Limit `--fetch-prices` to selected sectors |
+| `--prices-out PATH` | Price CSV destination |
+| `--flows-out PATH` | Merged flow CSV destination |
+| `--delay SECONDS` | Delay between PSX requests (default `1.0`) |
+| `--timeout SECONDS` | Per-request timeout (default `30`) |
+| `--proxy URL` | HTTP(S) proxy for token + data requests |
+| `--log-level LEVEL` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
+
+`--proxy` takes precedence over `PSX_PROXY`; if both are omitted, standard
+`HTTPS_PROXY` / `HTTP_PROXY` environment variables are honoured by `requests`.
+
+---
+
+## Testing
+
+```bash
+.venv/bin/python -m pytest -q
+```
+
+Current result: **105 passed**. The suite is fully offline:
+
+- PSX tests use a fake HTTP session with a synthetic token page and HTML
+  history tables.
+- NCCPL tests use local CSV fixtures and temporary directories.
+- No test contacts `dps.psx.com.pk`, NCCPL, or any other network service.
+
+Coverage highlights:
+
+- token extraction, malformed-token rejection, and token-page proxy forwarding;
+- `X-Req-Id` sent on historical POSTs;
+- one token refresh and retry after HTTP 403;
+- tokenless fallback and actionable 403 diagnostics;
+- proxy forwarding for both token and data requests;
+- chain-linked basket aggregation (turnover weights, equal-weight fallback,
+  base 1000, and stability when turnover shifts between flat constituents);
+- raw CSV schemas and round-trip parsing;
+- NCCPL alias mapping, equity filtering, cohort completion, zero-sum balancing;
+- zero-lookahead feature timing and HMM state ordering.
+
+---
+
+## Troubleshooting
+
+### `--fetch-prices` returns HTTP 403
+
+The portal requires a valid `X-Req-Id` token. The fetcher obtains and refreshes
+it automatically, so a persistent 403 usually means one of:
+
+1. **Token page unavailable or changed.** Check that
+   `https://dps.psx.com.pk/` returns 200 and still contains
+   `window.__ps = {... "_k": "..."}`.
+2. **Token and data requests use different egress IPs.** If you use a proxy,
+   make sure it is applied to both; the fetcher does this automatically for
+   `--proxy` / `PSX_PROXY` / `HTTPS_PROXY`.
+3. **Rate limiting.** Wait a minute and retry. The fetcher already uses a
+   one-second delay and bounded retries.
+4. **Temporary portal maintenance.** Check the portal in a browser; retry later.
+
+Do **not** respond by aggressively rotating user agents or hammering the
+endpoint. One clear browser identity plus the token is the supported pattern.
+
+### `--fetch-prices` succeeds but skips symbols
+
+A skipped symbol is usually renamed, delisted, or temporarily unavailable.
+The log names the symbol and the failure. Update `PSX_SECTOR_BASKETS` if a
+ticker has changed. The command exits non-zero when any symbol is skipped, but
+still writes the successful sectors.
+
+### `main.py --mode real` prints a schema guide
+
+`data/raw/` has no flow file. Download NCCPL FIPI/LIPI exports into
+`data/raw/nccpl/` and run the merge command. Prices alone are not enough for
+the real pipeline.
+
+### Feature matrix is empty
+
+The pipeline needs at least **31 sessions** (20-day warm-up + 10-day forward
+target + 1). Add more history to the raw exports.
+
+### NCCPL merge raises a zero-sum assertion
+
+The merged file did not net to zero for some `(date, sector)`. Common causes:
+
+- a partial export missing one side (FIPI or LIPI);
+- duplicate rows from overlapping files;
+- an unmapped client type that was skipped (check the log);
+- a sector alias that did not resolve.
+
+Fix the source exports and re-run the merge.
+
+### `ModuleNotFoundError` or missing Parquet engine
+
+Activate the project virtual environment and install the pinned requirements:
+
+```bash
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+### Charts do not open in a window
+
+Expected: the project forces Matplotlib's headless `Agg` backend. Open the
+generated PNG from `output/` instead.
+
+---
+
+## Data provenance and limitations
+
+- **Prices** come from the public PSX Data Portal. The fetcher sends one
+  request per symbol, keeps a polite delay, and does not bypass authentication
+  or access controls.
+- **Flows** come from NCCPL FIPI/LIPI exports supplied by the user. The
+  repository does not redistribute NCCPL data.
+- Raw data and generated Parquet files are gitignored; only code, tests, the
+  README, and the committed demo chart/matrices are tracked.
+- The committed heatmap is **synthetic demo output**, not investment advice or
+  a live trading signal.
+- PSX may change its HTML, token mechanism, or endpoint behavior. The fetcher
+  fails with a clear error rather than silently producing empty data.
+- Sector baskets are liquid representative samples, not official PSX sector
+  indices. Changing a basket changes the sector series; document any change.
+- PSX historical closes are **not corporate-action adjusted**. Splits, bonus
+  issues, and dividends can appear as one-day price drops in the raw feed; this
+  is especially visible in a sector's largest negative daily returns. The data
+  are kept as reported rather than silently adjusted.
+- Forward-return analysis is observational. It identifies lead-lag
+  associations, not causal trading edges.
+
+---
+
+## License and attribution
+
+This repository is a research/analytics project. PSX and NCCPL data remain
+subject to their respective terms of use. If you publish results, cite the
+data sources and describe whether the run used demo or real inputs.

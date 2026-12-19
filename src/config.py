@@ -74,8 +74,13 @@ TARGET_SECTORS: tuple[str, ...] = (
 # Real-data fetcher (PSX data portal)
 # ---------------------------------------------------------------------------
 # The data portal's historical page returns an HTML table in response to a
-# form POST containing the symbol.
+# form POST containing the symbol.  Since 2026-09-24 PSX also requires a
+# per-session request token in the ``X-Req-Id`` header.  The token is embedded
+# in every HTML page as ``window.__ps._k`` and is fetched from ``PSX_PORTAL_URL``
+# by :mod:`src.fetch_real_data`.
 PSX_HISTORICAL_URL: str = "https://dps.psx.com.pk/historical"
+PSX_PORTAL_URL: str = "https://dps.psx.com.pk/"
+PSX_TOKEN_HEADER: str = "X-Req-Id"
 PSX_USER_AGENT: str = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
@@ -87,8 +92,8 @@ PSX_MAX_RETRIES: int = 2
 # Optional HTTP(S) proxy for PSX requests, e.g. ``http://user:pass@host:8080``.
 # ``None`` uses direct connections; ``requests`` still honours the standard
 # ``HTTPS_PROXY`` / ``HTTP_PROXY`` environment variables unless overridden by
-# the CLI ``--proxy`` flag.  Useful when the data portal's WAF returns HTTP 403
-# to POST requests from the current network/region.
+# the CLI ``--proxy`` flag.  The token page and data POSTs always use the same
+# proxy/egress, because PSX may bind the token to the client IP.
 PSX_PROXY: str | None = None
 
 # Liquid constituent basket for every tracked sector.  The fetcher posts once
@@ -164,6 +169,14 @@ def _validate_config() -> None:
         raise ValueError("PSX_REQUEST_TIMEOUT_SECONDS must be positive.")
     if PSX_MAX_RETRIES < 0:
         raise ValueError("PSX_MAX_RETRIES must be non-negative.")
+    for name, value in (
+        ("PSX_HISTORICAL_URL", PSX_HISTORICAL_URL),
+        ("PSX_PORTAL_URL", PSX_PORTAL_URL),
+    ):
+        if not value.startswith(("http://", "https://")):
+            raise ValueError(f"{name} must be an absolute HTTP(S) URL.")
+    if not PSX_TOKEN_HEADER.strip():
+        raise ValueError("PSX_TOKEN_HEADER must not be empty.")
 
     if TURNOVER_ROLLING_WINDOW <= 0:
         raise ValueError("TURNOVER_ROLLING_WINDOW must be positive.")
