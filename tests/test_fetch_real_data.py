@@ -764,3 +764,122 @@ def test_merge_rejects_folder_without_flow_tables(tmp_path: Path):
 def test_merge_rejects_missing_folder(tmp_path: Path):
     with pytest.raises(FileNotFoundError, match="staging folder"):
         merge_nccpl_exports(tmp_path / "missing", output_path=tmp_path / "merged.csv")
+
+
+# ---------------------------------------------------------------------------
+# NCCPL Sector Wise date-range exports
+# ---------------------------------------------------------------------------
+
+RANGE_HEADER = (
+    '"CLIENT TYPE","SEC CODE","SECTOR NAME","MARKET TYPE","BUY VOLUME",'
+    '"BUY VALUE - PKR","SELL VOLUME","SELL VALUE - PKR","NET VOLUME",'
+    '"NET VALUE - PKR","USD"'
+)
+
+
+def _range_flow_row(client: str, sector: str, buy_pkr: str, sell_pkr: str, net: str) -> str:
+    return (
+        f'"{client}","S0005","{sector}","REG","1","{buy_pkr}","1","{sell_pkr}",'
+        f'"1","{net}","1"'
+    )
+
+
+def _range_grand_total(net_volume: str, net_value: str) -> str:
+    return (
+        f'"","---","---","GRAND-TOTAL","1","1","1","1",'
+        f'"{net_volume}","{net_value}","1"'
+    )
+
+
+def _write_range_export(path: Path, blocks: list[list[str]]) -> Path:
+    lines = [RANGE_HEADER]
+    for block in blocks:
+        lines.extend(block)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_price_calendar(path: Path, dates: list[str]) -> Path:
+    lines = ["Trade Date,Sector,Open,High,Low,Close,Volume,Total Traded Value (PKR)"]
+    for date in dates:
+        lines.append(f"{date},Commercial Banks,100,101,99,100,1000,100000")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_merge_dates_range_exports_from_psx_calendar(tmp_path: Path):
+    staging = tmp_path / "nccpl"
+    staging.mkdir()
+    _write_price_calendar(tmp_path / "psx_sector_prices.csv", ["2025-01-01", "2025-01-02"])
+    _write_range_export(
+        staging / "fipi_sector_wise_2025-01-01_2025-01-02.csv",
+        [
+            [
+                _range_flow_row(
+                    "FOREIGN CORPORATES", "Commercial Banks", "6000000", "5000000", "1000000"
+                ),
+                _range_grand_total("1000000", "1000000"),
+            ],
+            [
+                _range_flow_row(
+                    "FOREIGN CORPORATES", "Commercial Banks", "7000000", "5000000", "2000000"
+                ),
+                _range_grand_total("2000000", "2000000"),
+            ],
+        ],
+    )
+    _write_range_export(
+        staging / "lipi_sector_wise_2025-01-01_2025-01-02.csv",
+        [
+            [
+                _range_flow_row(
+                    "MUTUAL FUNDS", "Commercial Banks", "5000000", "6000000", "(1000000)"
+                ),
+                _range_grand_total("(1000000)", "(1000000)"),
+            ],
+            [
+                _range_flow_row(
+                    "MUTUAL FUNDS", "Commercial Banks", "5000000", "7000000", "(2000000)"
+                ),
+                _range_grand_total("(2000000)", "(2000000)"),
+            ],
+        ],
+    )
+    output = tmp_path / "merged.csv"
+
+    report = merge_nccpl_exports(staging, output_path=output)
+
+    assert report.rows_written == 22
+    assert report.groups == 2
+    assert report.adjusted_groups == 0
+
+    flows, _ = read_nccpl_flows(output)
+    assert set(flows["date"].dt.strftime("%Y-%m-%d")) == {"2025-01-01", "2025-01-02"}
+    assert set(flows["cohort"]) == set(COHORTS)
+    assert flows.groupby(["date", "sector"])["net_pkr"].sum().abs().max() == 0.0
+    foreign = flows[flows["cohort"] == "Foreign Corporates"].set_index("date")["net_pkr"]
+    assert foreign[pd.Timestamp("2025-01-01")] == 1_000_000
+    assert foreign[pd.Timestamp("2025-01-02")] == 2_000_000
+
+
+def test_merge_range_exports_requires_price_calendar(tmp_path: Path):
+    staging = tmp_path / "nccpl"
+    staging.mkdir()
+    _write_range_export(
+        staging / "fipi_sector_wise_2025-01-01_2025-01-01.csv",
+        [
+            [
+                _range_flow_row(
+                    "FOREIGN CORPORATES", "Commercial Banks", "6000000", "5000000", "1000000"
+                ),
+                _range_grand_total("1000000", "1000000"),
+            ]
+        ],
+    )
+
+    with pytest.raises(FileNotFoundError, match="PSX session dates"):
+        merge_nccpl_exports(
+            staging,
+            output_path=tmp_path / "merged.csv",
+            prices_path=tmp_path / "missing_prices.csv",
+        )

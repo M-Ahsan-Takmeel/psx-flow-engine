@@ -677,16 +677,30 @@ def parse_flow_frame(
     buy = _to_numeric(frame[buy_col]) if buy_col else None
     sell = _to_numeric(frame[sell_col]) if sell_col else None
     net = _to_numeric(frame[net_col]) if net_col else None
+    # NCCPL Sector Wise exports sign sell consideration values as negative
+    # (e.g. "(81,608,567)") while the canonical schema uses non-negative
+    # gross buy and sell values with net = buy - sell.  For already-positive
+    # tables this abs() is a no-op.
+    if sell is not None:
+        sell = sell.abs()
 
     if buy is None and sell is None:
         raise ValueError(
             f"{source}: flow file needs buy and sell values (or at least two of buy/sell/net)."
         )
-    if net is None:
+    if buy is not None and sell is not None:
+        # NCCPL rounds buy, sell and net independently, so the reported net
+        # can differ from buy - sell by 1 PKR.  Recompute it from the gross
+        # values so the canonical schema is internally consistent (and daily
+        # balancing has no residual baked into the largest cohort).
         net = buy - sell
+    elif net is None:
+        raise ValueError(
+            f"{source}: flow file needs at least two of buy/sell/net values."
+        )
     elif buy is None:
         buy = sell + net
-    elif sell is None:
+    else:  # sell is None
         sell = buy - net
 
     report = FlowParseReport(source=source, rows_read=len(frame))
@@ -843,6 +857,497 @@ def parse_price_frame(
     return out[PRICE_COLUMNS].reset_index(drop=True)
 
 
+# ---------------------------------------------------------------------------
+# NCCPL date-range exports
+# ---------------------------------------------------------------------------
+#
+# NCCPL's Sector Wise downloads for a date range arrive as a single CSV with
+# one header and one block per trading session, each block closed by a
+# ``GRAND-TOTAL`` row.  There is no date column: dates are implied by the
+# chronological order of the blocks inside the filename's date range.
+#
+# Two export glitches seen in real downloads are handled here:
+#   * a stray ``GRAND-TOTAL`` row splits a day into a 1-row block (dropped);
+#   * a truncated block repeats rows from the following day (dropped).
+# When a block is missing from one report, the remaining blocks are aligned
+# against the ``GRAND-TOTAL`` of the complete report (FIPI and LIPI totals are
+# mirror images) to find which sessions are absent.
+
+_RANGE_NAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})")
+_SENTINEL_MARKETS = frozenset({"TOTAL", "GRAND-TOTAL"})
+_SIGNATURE_TOLERANCE = 0.02
+_PARTIAL_DUPLICATE_SHARE = 0.9
+
+
+def _range_export_layout(frame: pd.DataFrame) -> dict[str, str | None] | None:
+    """Return resolved columns when ``frame`` looks like an NCCPL Sector Wise export."""
+    columns = _normalise_columns(frame)
+    if _resolve(columns, COLUMN_ALIASES["date"]) or _fallback_column(columns, "date"):
+        return None
+    sector = _resolve(columns, COLUMN_ALIASES["sector"]) or _fallback_column(columns, "sector")
+    cohort = _resolve(columns, COLUMN_ALIASES["cohort"]) or _fallback_column(columns, "cohort")
+    market = _resolve(columns, COLUMN_ALIASES["market_type"]) or _fallback_column(
+        columns, "market_type"
+    )
+    net_value = _resolve_metric(columns, "net_pkr")
+    if not (sector and cohort and market and net_value):
+        return None
+    net_volume = "net_volume" if "net_volume" in columns.columns else None
+    return {
+        "sector": sector,
+        "cohort": cohort,
+        "market_type": market,
+        "net_value": net_value,
+        "net_volume": net_volume,
+    }
+
+
+def _has_grand_total(frame: pd.DataFrame, layout: dict[str, str | None]) -> bool:
+    columns = _normalise_columns(frame)
+    markets = (
+        columns[layout["market_type"]].astype("string").str.strip().str.upper().fillna("")
+    )
+    return bool(markets.eq("GRAND-TOTAL").any())
+
+
+def is_range_export(frame: pd.DataFrame, *, source: str = "<memory>") -> bool:
+    """True for NCCPL Sector Wise exports without a date column.
+
+    Normal range exports close each day with a ``GRAND-TOTAL`` row.  A
+    single-day download can omit that row (and is only accepted when the
+    filename names that one day), which keeps the corrupt 2026-11-18 fragment
+    parseable without mistaking arbitrary tables for range exports.
+    """
+    layout = _range_export_layout(frame)
+    if layout is None:
+        return False
+    if _has_grand_total(frame, layout):
+        return True
+    try:
+        start, end = _filename_range(source)
+    except ValueError:
+        return False
+    return start == end
+
+
+def _cell_text(value: object) -> str:
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(value)
+
+
+def _row_tuples(frame: pd.DataFrame) -> set[tuple[str, ...]]:
+    columns = [frame[column].tolist() for column in frame.columns]
+    return {
+        tuple(_cell_text(value) for value in row)
+        for row in zip(*columns)
+    }
+
+
+def _row_hashes(frame: pd.DataFrame) -> set[int]:
+    """Return a hash set of ``frame`` rows for fast overlap screening."""
+    if frame.empty:
+        return set()
+    return set(pd.util.hash_pandas_object(frame, index=False).to_numpy())
+
+
+def _mostly_repeats(block: pd.DataFrame, following: pd.DataFrame) -> bool:
+    rows = _row_hashes(block)
+    if not rows:
+        return False
+    if len(rows & _row_hashes(following)) / len(rows) < _PARTIAL_DUPLICATE_SHARE:
+        return False
+    # Confirm on full row values so a hash collision cannot drop a day.
+    exact = _row_tuples(block)
+    return bool(exact) and (
+        len(exact & _row_tuples(following)) / len(exact) >= _PARTIAL_DUPLICATE_SHARE
+    )
+
+
+@dataclass
+class RangeExportBlocks:
+    """Daily data blocks split out of one NCCPL date-range export."""
+
+    source: str
+    blocks: list[pd.DataFrame]
+    signatures: list[tuple[float, float] | None]
+    dropped_empty: int = 0
+    dropped_partial: int = 0
+    dropped_duplicates: int = 0
+
+
+def _dedupe_rows(data: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Drop exact duplicate data rows (an NCCPL export glitch in some files)."""
+    before = len(data)
+    deduped = data.drop_duplicates(ignore_index=True)
+    return deduped, before - len(deduped)
+
+
+def _split_client_restarts(
+    data: pd.DataFrame, client_column: str
+) -> list[pd.DataFrame]:
+    """Split a block when a new session restarts the client-type sequence.
+
+    A broken export can omit a day's ``GRAND-TOTAL``, concatenating the next
+    session directly after it.  Within a real session each client type forms
+    one contiguous run (across market segments); seeing a client type re-enter
+    after another cohort has run therefore marks the next session.
+    """
+    clients = (
+        data[client_column].astype("string").str.strip().fillna("").tolist()
+    )
+    starts: list[int] = [0]
+    seen: set[str] = set()
+    previous = None
+    for index, client in enumerate(clients):
+        if not client or client == previous:
+            continue
+        if client in seen:
+            starts.append(index)
+            seen = set()
+        seen.add(client)
+        previous = client
+    if len(starts) == 1:
+        return [data.reset_index(drop=True)]
+    ends = [*starts[1:], len(data)]
+    return [
+        data.iloc[start:end].reset_index(drop=True)
+        for start, end in zip(starts, ends)
+    ]
+
+
+def _split_blocks(
+    data: pd.DataFrame, client_column: str
+) -> list[pd.DataFrame]:
+    return _split_client_restarts(data, client_column)
+
+
+def split_range_export(frame: pd.DataFrame, *, source: str = "<memory>") -> RangeExportBlocks:
+    """Split a date-range export into its daily data blocks.
+
+    ``TOTAL``/``GRAND-TOTAL`` rows are removed from the returned blocks; the
+    ``GRAND-TOTAL`` ``(net_volume, net_value)`` pair is kept as a signature
+    used to align incomplete exports against the trading calendar.  A fragment
+    whose day has no ``GRAND-TOTAL`` row (or a single-day export without one)
+    gets a ``None`` signature and is dated positionally when it is the only
+    block for its filename range.
+    """
+    layout = _range_export_layout(frame)
+    if layout is None:
+        raise ValueError(f"{source}: not an NCCPL date-range export (no date column).")
+
+    columns = _normalise_columns(frame).reset_index(drop=True)
+    markets = (
+        columns[layout["market_type"]]
+        .astype("string")
+        .str.strip()
+        .str.upper()
+        .fillna("")
+        .to_numpy(dtype=object)
+    )
+    is_grand = np.fromiter(
+        (value == "GRAND-TOTAL" for value in markets), dtype=bool, count=len(markets)
+    )
+    is_sentinel = np.fromiter(
+        (value in _SENTINEL_MARKETS for value in markets), dtype=bool, count=len(markets)
+    )
+    client_column = layout["cohort"]
+    gt_positions = np.flatnonzero(is_grand)
+
+    dropped_empty = 0
+    dropped_duplicates = 0
+    raw_blocks: list[tuple[pd.DataFrame, tuple[float, float] | None]] = []
+    raw_hashes: list[set[int]] = []
+    if gt_positions.size == 0:
+        start_day, end_day = _filename_range(source)
+        if start_day != end_day:
+            raise ValueError(
+                f"{source}: date-range export has no GRAND-TOTAL rows; only a "
+                "single-day export without GRAND-TOTAL is supported."
+            )
+        data = columns.loc[~is_sentinel].copy()
+        data, duplicates = _dedupe_rows(data)
+        dropped_duplicates += duplicates
+        if data.empty:
+            raise ValueError(f"{source}: single-day export contains no data rows.")
+        for section in _split_blocks(data, client_column):
+            raw_blocks.append((section, None))
+            raw_hashes.append(_row_hashes(section))
+    else:
+        # Parse every GRAND-TOTAL signature in one vectorised pass; a scalar
+        # _to_numeric call per block is far too slow across a 10-year staging set.
+        gt_rows = columns.iloc[gt_positions]
+        volume_column = layout["net_volume"]
+        gt_volumes = (
+            _to_numeric(gt_rows[volume_column]).to_numpy(dtype=float)
+            if volume_column
+            else np.full(len(gt_positions), np.nan)
+        )
+        gt_values = _to_numeric(gt_rows[layout["net_value"]]).to_numpy(dtype=float)
+
+        last_gt = int(gt_positions[-1])
+        region = columns.iloc[:last_gt]
+        data_mask = ~is_sentinel[:last_gt]
+        data_region = region.loc[data_mask].copy()
+        if data_region.empty:
+            dropped_empty = len(gt_positions)
+        else:
+            # Tag each data row with the GRAND-TOTAL block it belongs to and
+            # remove exact duplicate rows within that block in one pass.  A
+            # precomputed row hash also speeds up adjacent-block overlap checks.
+            hash_col = "__nccpl_row_hash__"
+            while hash_col in data_region.columns:
+                hash_col += "_"
+            data_region[hash_col] = pd.util.hash_pandas_object(
+                data_region, index=False
+            ).to_numpy()
+            block_ids = np.cumsum(is_grand[:last_gt])[data_mask]
+            raw_sizes = np.bincount(block_ids, minlength=len(gt_positions))
+            dropped_empty = int(np.sum(raw_sizes == 0))
+            marker = "__nccpl_block__"
+            while marker in data_region.columns:
+                marker += "_"
+            probe = data_region.copy()
+            probe[marker] = block_ids
+            duplicate_mask = probe.duplicated(keep="first").to_numpy(dtype=bool)
+            dropped_duplicates = int(duplicate_mask.sum())
+            unique_data = data_region.loc[~duplicate_mask].reset_index(drop=True)
+            unique_ids = block_ids[~duplicate_mask]
+            sizes = np.bincount(unique_ids, minlength=len(gt_positions))
+            offset = 0
+            for number, size in enumerate(sizes):
+                if size == 0:
+                    continue
+                chunk = unique_data.iloc[offset : offset + int(size)].reset_index(drop=True)
+                offset += int(size)
+                signature = (float(gt_volumes[number]), float(gt_values[number]))
+                sections = _split_blocks(chunk, client_column)
+                for section_index, section in enumerate(sections):
+                    section_signature = signature if section_index == len(sections) - 1 else None
+                    raw_hashes.append(set(section[hash_col].tolist()))
+                    raw_blocks.append(
+                        (section.drop(columns=hash_col), section_signature)
+                    )
+        if last_gt + 1 < len(columns):
+            LOGGER.warning(
+                "%s: ignored %d row(s) after the last GRAND-TOTAL",
+                source,
+                len(columns) - last_gt - 1,
+            )
+
+    blocks: list[pd.DataFrame] = []
+    signatures: list[tuple[float, float] | None] = []
+    dropped_partial = 0
+    key_cache: dict[int, set[tuple[str, ...]]] = {}
+
+    def keys_for(index: int) -> set[tuple[str, ...]]:
+        if index not in key_cache:
+            key_cache[index] = _row_tuples(raw_blocks[index][0])
+        return key_cache[index]
+
+    for index, (data, signature) in enumerate(raw_blocks):
+        if index + 1 < len(raw_blocks):
+            following = raw_blocks[index + 1][0]
+            if len(data) < len(following):
+                hashes = raw_hashes[index]
+                if (
+                    hashes
+                    and len(hashes & raw_hashes[index + 1]) / len(hashes)
+                    >= _PARTIAL_DUPLICATE_SHARE
+                ):
+                    rows = keys_for(index)
+                    overlap = len(rows & keys_for(index + 1)) if rows else 0
+                    if rows and overlap / len(rows) >= _PARTIAL_DUPLICATE_SHARE:
+                        dropped_partial += 1
+                        LOGGER.warning(
+                            "%s: dropped %d-row partial duplicate block before block %d",
+                            source,
+                            len(data),
+                            index + 2,
+                        )
+                        continue
+        blocks.append(data.reset_index(drop=True))
+        signatures.append(signature)
+
+    if dropped_empty:
+        LOGGER.warning("%s: dropped %d stray GRAND-TOTAL block(s)", source, dropped_empty)
+    if dropped_duplicates:
+        LOGGER.warning(
+            "%s: dropped %d exact duplicate data row(s)", source, dropped_duplicates
+        )
+    if not blocks:
+        raise ValueError(f"{source}: date-range export contains no daily blocks.")
+    return RangeExportBlocks(
+        source=source,
+        blocks=blocks,
+        signatures=signatures,
+        dropped_empty=dropped_empty,
+        dropped_partial=dropped_partial,
+        dropped_duplicates=dropped_duplicates,
+    )
+
+
+def _report_kind(source: str) -> str:
+    """Return ``fipi`` / ``lipi`` (or the source name) for overlap detection."""
+    match = re.search(
+        r"(?:^|[_-])(fipi|lipi)(?:[_-]|$)", Path(source).stem, flags=re.IGNORECASE
+    )
+    return match.group(1).lower() if match else Path(source).stem.lower()
+
+
+def _filename_range(source: str) -> tuple[pd.Timestamp, pd.Timestamp]:
+    match = _RANGE_NAME_RE.search(Path(source).name)
+    if match is None:
+        raise ValueError(
+            f"{source}: date-range export has no date column and no "
+            "YYYY-MM-DD_YYYY-MM-DD range in its filename; rename it with its export dates."
+        )
+    start = pd.Timestamp(match.group(1)).normalize()
+    end = pd.Timestamp(match.group(2)).normalize()
+    if start > end:
+        raise ValueError(
+            f"{source}: filename range starts after it ends "
+            f"({match.group(1)} > {match.group(2)}); rename it with the correct end date."
+        )
+    return start, end
+
+
+def _signatures_mirror(left: tuple[float, float], right: tuple[float, float]) -> bool:
+    """True when two GRAND-TOTALs are opposites (FIPI vs LIPI) within tolerance."""
+    for a, b in zip(left, right):
+        if pd.isna(a) or pd.isna(b):
+            continue
+        if abs(a + b) > _SIGNATURE_TOLERANCE * max(abs(a), abs(b), 1.0):
+            return False
+    return True
+
+
+def _align_blocks_to_days(
+    blocks: RangeExportBlocks,
+    days: list[pd.Timestamp],
+    reference: dict[pd.Timestamp, list[tuple[float, float]]],
+) -> list[pd.Timestamp]:
+    assigned: list[pd.Timestamp] = []
+    cursor = 0
+    for number, signature in enumerate(blocks.signatures, start=1):
+        if signature is None:
+            raise ValueError(
+                f"{blocks.source}: day block {number}/{len(blocks.signatures)} has no "
+                "GRAND-TOTAL signature and cannot be aligned inside a partial range export."
+            )
+        match_at = None
+        for index in range(cursor, len(days)):
+            known = reference.get(days[index])
+            if known and any(_signatures_mirror(signature, other) for other in known):
+                match_at = index
+                break
+        if match_at is None:
+            raise ValueError(
+                f"{blocks.source}: day block {number}/{len(blocks.signatures)} matches no "
+                "remaining session's GRAND-TOTAL; re-export the missing or overlapping day."
+            )
+        if match_at > cursor:
+            missing = ", ".join(day.strftime("%Y-%m-%d") for day in days[cursor:match_at])
+            LOGGER.warning("%s: no rows for session(s) %s", blocks.source, missing)
+        assigned.append(days[match_at])
+        cursor = match_at + 1
+    if cursor < len(days):
+        missing = ", ".join(day.strftime("%Y-%m-%d") for day in days[cursor:])
+        LOGGER.warning("%s: no rows for session(s) %s", blocks.source, missing)
+    return assigned
+
+
+def parse_range_export_tables(
+    tables: list[tuple[str, pd.DataFrame]],
+    sessions: Iterable[object],
+) -> tuple[pd.DataFrame, list[FlowParseReport]]:
+    """Canonicalise NCCPL date-range exports using the PSX trading calendar.
+
+    ``tables`` holds ``(source_name, frame)`` pairs; the date range is read
+    from each source name.  ``sessions`` are the trading dates from the PSX
+    price file.  Complete exports are dated positionally; exports with fewer
+    blocks than sessions are aligned by matching their ``GRAND-TOTAL`` rows
+    against the already-dated exports (FIPI and LIPI totals are mirrors).
+    """
+    dates = pd.to_datetime(list(sessions), errors="coerce")
+    calendar = sorted(
+        {pd.Timestamp(day).normalize() for day in dates if not pd.isna(day)}
+    )
+    if not calendar:
+        raise ValueError("Date-range exports need PSX session dates to assign dates.")
+
+    prepared: list[tuple[RangeExportBlocks, list[pd.Timestamp], bool]] = []
+    reference: dict[pd.Timestamp, list[tuple[float, float]]] = {}
+    for source, frame in tables:
+        start, end = _filename_range(source)
+        days = [day for day in calendar if start <= day <= end]
+        if not days:
+            raise ValueError(
+                f"{source}: no PSX session between {start.date()} and {end.date()}."
+            )
+        blocks = split_range_export(frame, source=source)
+        if len(blocks.blocks) > len(days):
+            raise ValueError(
+                f"{source}: found {len(blocks.blocks)} daily block(s) for {len(days)} "
+                f"session(s) between {start.date()} and {end.date()}."
+            )
+        complete = len(blocks.blocks) == len(days)
+        if complete:
+            for day, signature in zip(days, blocks.signatures):
+                if signature is not None:
+                    reference.setdefault(day, []).append(signature)
+        prepared.append((blocks, days, complete))
+
+    flows_parts: list[pd.DataFrame] = []
+    reports: list[FlowParseReport] = []
+    used_days: dict[tuple[pd.Timestamp, str], str] = {}
+    for blocks, days, complete in prepared:
+        assigned = days if complete else _align_blocks_to_days(blocks, days, reference)
+        kind = _report_kind(blocks.source)
+        duplicate_days = [day for day in assigned if (day, kind) in used_days]
+        if duplicate_days:
+            # A single-day download is redundant when the matching range export
+            # already covers that session (the yearly 2026 FIPI export contains
+            # the same 2026-11-18 rows, fused with 2026-11-19).
+            if (
+                complete
+                and len(blocks.blocks) == 1
+                and blocks.signatures == [None]
+                and len(assigned) == 1
+            ):
+                LOGGER.info(
+                    "%s: skipped duplicate single-day export for %s; already covered by %s",
+                    blocks.source,
+                    assigned[0].strftime("%Y-%m-%d"),
+                    used_days[(assigned[0], kind)],
+                )
+                continue
+            first = duplicate_days[0]
+            previous = used_days[(first, kind)]
+            raise ValueError(
+                f"{blocks.source}: session {first.date()} is already covered by "
+                f"{previous}; remove overlapping exports."
+            )
+        for day in assigned:
+            used_days[(day, kind)] = blocks.source
+        dated = pd.concat(
+            [block.assign(trade_date=day) for day, block in zip(assigned, blocks.blocks)],
+            ignore_index=True,
+        )
+        parsed, report = parse_flow_frame(dated, source=blocks.source)
+        flows_parts.append(parsed)
+        reports.append(report)
+
+    if not flows_parts:
+        raise ValueError("No NCCPL date-range flow tables were parsed.")
+    return pd.concat(flows_parts, ignore_index=True), reports
+
+
 def read_nccpl_flows(path: Path | str) -> tuple[pd.DataFrame, FlowParseReport]:
     """Parse all flow tables in one CSV/XLSX export."""
     path = Path(path)
@@ -902,17 +1407,36 @@ def load_raw_directory(
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[FlowParseReport]]:
     """Load every CSV/XLSX below ``raw_dir`` into tidy ``(flows, prices, reports)``.
 
-    Flow files need date, sector, client type and market type columns.  Price
-    files need date, close and either a sector column or a sector name in the
-    filename.  Multiple files and multi-sheet workbooks are concatenated.
+    Flow files need date, sector, client type and market type columns.  NCCPL
+    Sector Wise date-range exports (no date column, ``GRAND-TOTAL`` blocks) are
+    dated from the PSX price sessions in the same directory.  Price files need
+    date, close and either a sector column or a sector name in the filename.
+    Multiple files and multi-sheet workbooks are concatenated.
+
+    When the balanced ``nccpl_fipi_lipi.csv`` produced by the merger is present,
+    raw staging exports under ``nccpl/`` are ignored so they are not counted
+    twice.
     """
     directory = Path(raw_dir)
     files = discover_raw_files(directory)
+    merged_flows = directory / "nccpl_fipi_lipi.csv"
+    staging_dir = (directory / "nccpl").resolve()
+    if merged_flows.exists():
+        staging = [path for path in files if path.resolve().is_relative_to(staging_dir)]
+        if staging:
+            LOGGER.info(
+                "Using merged %s; ignoring %d staging export(s) under %s",
+                merged_flows.name,
+                len(staging),
+                staging_dir,
+            )
+            files = [path for path in files if path.resolve() not in {p.resolve() for p in staging}]
     if not files:
         raise FileNotFoundError(f"No CSV/XLSX files found under {directory}.")
 
     flow_parts: list[pd.DataFrame] = []
     price_parts: list[pd.DataFrame] = []
+    range_tables: list[tuple[str, pd.DataFrame]] = []
     reports: list[FlowParseReport] = []
     for path in files:
         default_sector = infer_sector_from_filename(path.name)
@@ -930,12 +1454,25 @@ def load_raw_directory(
                 price_parts.append(
                     parse_price_frame(frame, source=source, default_sector=default_sector)
                 )
+            elif is_range_export(frame, source=source):
+                range_tables.append((source, frame))
             else:
                 LOGGER.warning(
                     "%s: skipped table with unrecognised columns: %s",
                     source,
                     list(frame.columns)[:8],
                 )
+
+    if range_tables:
+        if not price_parts:
+            raise ValueError(
+                f"Date-range NCCPL exports under {directory} have no date column; "
+                "add a PSX price file with trading dates alongside them."
+            )
+        session_dates = pd.concat(price_parts, ignore_index=True)["date"].dropna().unique()
+        range_flows, range_reports = parse_range_export_tables(range_tables, session_dates)
+        flow_parts.append(range_flows)
+        reports.extend(range_reports)
 
     if not flow_parts:
         raise ValueError(

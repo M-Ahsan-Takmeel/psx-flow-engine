@@ -3,13 +3,14 @@
 ![PSX Institutional Flow & Sector Rotation Matrix](output/psx_fipi_lipi_heatmap.png)
 
 ![Python](https://img.shields.io/badge/python-3.13-blue)
-![Tests](https://img.shields.io/badge/tests-105%20passing-brightgreen)
-![Data: synthetic demo](https://img.shields.io/badge/data-synthetic%20demo-orange)
+![Tests](https://img.shields.io/badge/tests-114%20passing-brightgreen)
+![Data: real NCCPL/PSX](https://img.shields.io/badge/data-real%20NCCPL%2FPSX-brightgreen)
 
 > **Chart provenance:** the heatmap above was generated with
-> `main.py --mode demo` using the synthetic price/flow generator. After adding
-> real NCCPL exports, run `main.py --mode real` to regenerate it and update this
-> badge to `real`.
+> `main.py --mode real` using live-fetched PSX sector prices and locally staged
+> NCCPL FIPI/LIPI exports covering 2016-12-19 to 2026-12-18. Model-ready
+> features span 2017-01-16 to 2026-12-04 after warm-up and forward-target
+> tails.
 
 Analytics engine for NCCPL participant-wise flow data on the Pakistan Stock
 Exchange (PSX): cohort-level positioning, sector rotation, forward-return
@@ -110,7 +111,7 @@ lead-lag inference, 3-state HMM regimes, and the publication heatmap.
 | Real PSX price fetch | Complete; verified live against `dps.psx.com.pk` |
 | NCCPL FIPI/LIPI merge | Complete; requires user-downloaded exports |
 | Feature matrix / models / heatmap | Complete |
-| Offline test suite | 105 tests passing |
+| Offline test suite | 114 tests passing |
 
 Live price verification at the time of writing: `POST /historical` for `HBL`
 returned 2,480 daily rows from **2016-12-19 to 2026-12-18** (about ten years).
@@ -118,6 +119,10 @@ The endpoint returns the symbol's full available history in one response, so
 there is no month-by-month loop. A full basket fetch produced **17,360 sector
 rows** (2,480 sessions × 7 sectors) with no nulls and every sector based at
 `1000.0` on its first date.
+
+At the time of writing, the merged NCCPL flow file covers all **2,480 PSX
+sessions** from **2016-12-19 to 2026-12-18** across 7 sectors × 11 cohorts
+(190,960 rows, zero-sum balanced).
 
 ---
 
@@ -380,12 +385,36 @@ The merger:
 4. Tags every row as `Market Type = Equity` and drops debt/T-Bill/Sukuk rows.
 5. Combines FIPI and LIPI on `(date, sector, cohort)`.
 6. Fills missing cohorts with zeros.
-7. Rebalances each `(date, sector)` block so all 11 cohorts net to zero.
+7. Recomputes each row's net value as `Buy - Sell` (NCCPL rounds gross and net
+   independently, occasionally leaving a 1 PKR mismatch), then rebalances each
+   `(date, sector)` block so all 11 cohorts net to zero.
 8. Writes `data/raw/nccpl_fipi_lipi.csv` and re-parses it as a final
    validation step.
 
 Unmapped client types are **logged with row counts and skipped**, never
 silently dropped.
+
+#### NCCPL Sector Wise date-range exports
+
+The merger also accepts NCCPL **Sector Wise** range exports: one header, no
+date column, and one daily block per trading session closed by a
+`GRAND-TOTAL` row. Dates are assigned from the PSX trading calendar in
+`data/raw/psx_sector_prices.csv` (override with `--prices-out` when running
+the fetcher), so a price file must be present beside the staging folder. Chunk
+yearly FIPI exports and half-yearly LIPI exports to keep NCCPL downloads
+responsive.
+
+Export glitches handled automatically, with warnings:
+
+- stray empty `GRAND-TOTAL` blocks are dropped;
+- exact duplicate rows inside one daily block are deduplicated;
+- a truncated block repeating the following day's rows is dropped;
+- a block missing its `GRAND-TOTAL` row is split where a new session restarts
+  the client-type sequence (for example FIPI 2026-11-18 fused into 2026-11-19);
+- an export with missing days is aligned by matching its `GRAND-TOTAL` pair
+  against the mirrored FIPI/LIPI total on the PSX calendar;
+- overlapping date ranges within the same report family (`fipi` or `lipi`)
+  are rejected, while complementary same-day FIPI and LIPI blocks combine.
 
 ---
 
@@ -417,8 +446,10 @@ eleven cohorts and net to zero.
   `INDIVIDUALS`, `NBFC`, and `OTHERS`.
 - **`Market Type`** must be present. Equity/Ready/Cash rows are kept; anything
   containing Debt, T-Bill, Sukuk, Bond, or Money Market is discarded.
-- **`Net Value (PKR)`** is optional; when absent it is computed as
-  `Buy Value - Sell Value`.
+- **`Net Value (PKR)`** is optional and recomputed as `Buy Value - Sell Value`
+  whenever both gross values are present (removing 1 PKR independent-rounding
+  discrepancies); if the gross columns are incomplete, at least two of
+  buy/sell/net must be supplied.
 
 ### `data/raw/psx_sector_prices.csv`
 
@@ -601,7 +632,7 @@ states, and a non-empty PNG render.
 .venv/bin/python -m pytest -q
 ```
 
-Current result: **105 passed**. The suite is fully offline:
+Current result: **114 passed**. The suite is fully offline:
 
 - PSX tests use a fake HTTP session with a synthetic token page and HTML
   history tables.
@@ -619,6 +650,8 @@ Coverage highlights:
   base 1000, and stability when turnover shifts between flat constituents);
 - raw CSV schemas and round-trip parsing;
 - NCCPL alias mapping, equity filtering, cohort completion, zero-sum balancing;
+- Sector Wise range-export date assignment, mirrored-total alignment, duplicate
+  and glitch cleanup, and missing-calendar errors;
 - zero-lookahead feature timing and HMM state ordering.
 
 ---
@@ -695,9 +728,9 @@ generated PNG from `output/` instead.
 - **Flows** come from NCCPL FIPI/LIPI exports supplied by the user. The
   repository does not redistribute NCCPL data.
 - Raw data and generated Parquet files are gitignored; only code, tests, the
-  README, and the committed demo chart/matrices are tracked.
-- The committed heatmap is **synthetic demo output**, not investment advice or
-  a live trading signal.
+  README, and the committed real-data chart/matrices are tracked.
+- The committed heatmap and matrices were regenerated from the local real-data
+  run and are not investment advice or a live trading signal.
 - PSX may change its HTML, token mechanism, or endpoint behavior. The fetcher
   fails with a clear error rather than silently producing empty data.
 - Sector baskets are liquid representative samples, not official PSX sector

@@ -45,10 +45,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
-
 from src.config import (
     COHORTS,
     PSX_HISTORICAL_URL,
@@ -68,8 +68,11 @@ from src.nccpl_parser import (
     PRICE_COLUMNS,
     classify_table,
     discover_raw_files,
+    is_range_export,
     parse_flow_frame,
+    parse_range_export_tables,
     read_nccpl_flows,
+    read_psx_prices,
     read_tables,
 )
 
@@ -839,16 +842,35 @@ def _parse_flow_table(frame: pd.DataFrame, source: str) -> pd.DataFrame:
 
 def _complete_cohorts(flows: pd.DataFrame) -> pd.DataFrame:
     """Ensure every ``(date, sector)`` block has one row per canonical cohort."""
-    blocks: list[pd.DataFrame] = []
-    for (date, sector), group in flows.groupby(["date", "sector"], sort=False):
-        block = (
-            group.set_index("cohort")[["buy_pkr", "sell_pkr", "net_pkr"]]
-            .reindex(list(COHORTS), fill_value=0.0)
-        )
-        block["date"] = date
-        block["sector"] = sector
-        blocks.append(block.reset_index())
-    return pd.concat(blocks, ignore_index=True)
+    if flows.empty:
+        return flows[["date", "sector", "cohort", "buy_pkr", "sell_pkr", "net_pkr"]].copy()
+    pairs = (
+        flows[["date", "sector"]]
+        .drop_duplicates()
+        .sort_values(["date", "sector"])
+        .reset_index(drop=True)
+    )
+    cohort_count = len(COHORTS)
+    pair_count = len(pairs)
+    full_index = pd.MultiIndex.from_arrays(
+        [
+            np.repeat(pairs["date"].to_numpy(), cohort_count),
+            np.repeat(pairs["sector"].to_numpy(), cohort_count),
+            np.tile(np.asarray(COHORTS, dtype=object), pair_count),
+        ],
+        names=["date", "sector", "cohort"],
+    )
+    if not flows.set_index(["date", "sector", "cohort"]).index.is_unique:
+        raise AssertionError("Flow rows must be unique before completing cohorts.")
+    completed = (
+        flows.set_index(["date", "sector", "cohort"])[["buy_pkr", "sell_pkr", "net_pkr"]]
+        .reindex(full_index, fill_value=0.0)
+        .reset_index()
+    )
+    completed["buy_pkr"] = completed["buy_pkr"].astype("float64")
+    completed["sell_pkr"] = completed["sell_pkr"].astype("float64")
+    completed["net_pkr"] = completed["net_pkr"].astype("float64")
+    return completed
 
 
 def _balance_flows(flows: pd.DataFrame) -> tuple[pd.DataFrame, int]:
@@ -859,23 +881,33 @@ def _balance_flows(flows: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     both gross values non-negative.
     """
     balanced = flows.copy()
-    adjusted = 0
-    for _, indices in balanced.groupby(["date", "sector"], sort=False).groups.items():
-        residual = balanced.loc[indices, "net_pkr"].sum()
-        if abs(residual) <= 1e-9:
-            continue
-        target = (
-            balanced.loc[indices, "buy_pkr"] + balanced.loc[indices, "sell_pkr"]
-        ).idxmax()
-        if residual > 0:
-            balanced.loc[target, "sell_pkr"] += residual
-        else:
-            balanced.loc[target, "buy_pkr"] += -residual
-        balanced.loc[target, "net_pkr"] = (
-            balanced.loc[target, "buy_pkr"] - balanced.loc[target, "sell_pkr"]
-        )
-        adjusted += 1
-    return balanced, adjusted
+    if balanced.empty:
+        return balanced, 0
+    group_keys = [balanced["date"], balanced["sector"]]
+    residual_by_row = balanced.groupby(group_keys, sort=False)["net_pkr"].transform("sum")
+    nonzero = residual_by_row.abs() > 1e-9
+    if not nonzero.any():
+        return balanced, 0
+
+    gross = balanced["buy_pkr"] + balanced["sell_pkr"]
+    target_by_group = gross.groupby(group_keys, sort=False).idxmax()
+    group_residual = (
+        balanced.loc[nonzero]
+        .groupby(["date", "sector"], sort=False)["net_pkr"]
+        .sum()
+    )
+    targets = target_by_group.reindex(group_residual.index)
+    residuals = group_residual.to_numpy(dtype=float)
+    excess = residuals > 0
+
+    sell_values = balanced.loc[targets, "sell_pkr"].to_numpy(dtype=float).copy()
+    buy_values = balanced.loc[targets, "buy_pkr"].to_numpy(dtype=float).copy()
+    sell_values[excess] += residuals[excess]
+    buy_values[~excess] += -residuals[~excess]
+    balanced.loc[targets, "sell_pkr"] = sell_values
+    balanced.loc[targets, "buy_pkr"] = buy_values
+    balanced.loc[targets, "net_pkr"] = buy_values - sell_values
+    return balanced, int(len(group_residual))
 
 
 def write_flow_csv(flows: pd.DataFrame, path: Path | str = DEFAULT_FLOWS_PATH) -> Path:
@@ -898,12 +930,37 @@ def write_flow_csv(flows: pd.DataFrame, path: Path | str = DEFAULT_FLOWS_PATH) -
     return target
 
 
+def _session_calendar(source: Path, prices_path: Path | str | None) -> list[pd.Timestamp]:
+    """Return PSX trading sessions needed to date NCCPL range exports."""
+    if prices_path is not None:
+        candidates = [Path(prices_path)]
+    else:
+        candidates = [
+            source.resolve().parent / "psx_sector_prices.csv",
+            DEFAULT_PRICES_PATH,
+        ]
+    found = next((candidate for candidate in candidates if candidate.exists()), None)
+    if found is None:
+        raise FileNotFoundError(
+            "Date-range NCCPL exports need PSX session dates; provide a PSX price CSV "
+            f"(looked for: {', '.join(str(candidate) for candidate in candidates)})."
+        )
+    prices = read_psx_prices(found)
+    return sorted(prices["date"].dropna().unique().tolist())
+
+
 def merge_nccpl_exports(
     source_dir: Path | str,
     *,
     output_path: Path | str = DEFAULT_FLOWS_PATH,
+    prices_path: Path | str | None = None,
 ) -> MergeReport:
-    """Merge all FIPI/LIPI exports in ``source_dir`` into one balanced CSV."""
+    """Merge all FIPI/LIPI exports in ``source_dir`` into one balanced CSV.
+
+    Dated flow tables need no calendar.  NCCPL Sector Wise date-range exports
+    (no date column) are dated from the PSX sessions in ``prices_path``, or
+    from ``psx_sector_prices.csv`` beside ``source_dir`` / the default path.
+    """
     source = Path(source_dir)
     if not source.is_dir():
         raise FileNotFoundError(f"NCCPL staging folder not found: {source}")
@@ -918,21 +975,30 @@ def merge_nccpl_exports(
         raise FileNotFoundError(f"No CSV/XLSX files found under {source}.")
 
     parts: list[pd.DataFrame] = []
+    range_tables: list[tuple[str, pd.DataFrame]] = []
     tables_read = 0
     for path in files:
         for source_name, frame in read_tables(path):
             if frame.empty:
                 continue
-            if classify_table(frame) != "flows":
+            if classify_table(frame) == "flows":
+                parts.append(_parse_flow_table(frame, source_name))
+                tables_read += 1
+            elif is_range_export(frame, source=source_name):
+                range_tables.append((source_name, frame))
+                tables_read += 1
+            else:
                 LOGGER.info("Skipping non-flow table %s", source_name)
-                continue
-            parts.append(_parse_flow_table(frame, source_name))
-            tables_read += 1
+
+    if range_tables:
+        sessions = _session_calendar(source, prices_path)
+        range_flows, _ = parse_range_export_tables(range_tables, sessions)
+        parts.append(range_flows)
 
     if not parts:
         raise ValueError(
             f"No NCCPL flow tables found under {source}. A flow file needs date, "
-            "sector and client type columns."
+            "sector and client type columns, or Sector Wise GRAND-TOTAL blocks."
         )
 
     combined = pd.concat(parts, ignore_index=True)
@@ -1017,7 +1083,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--prices-out",
         type=Path,
         default=DEFAULT_PRICES_PATH,
-        help=f"Price CSV destination (default: {DEFAULT_PRICES_PATH}).",
+        help=(
+            "PSX price CSV destination for --fetch-prices; also used as the "
+            f"session calendar for --merge-nccpl-dir (default: {DEFAULT_PRICES_PATH})."
+        ),
     )
     parser.add_argument(
         "--flows-out",
@@ -1097,7 +1166,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.merge_nccpl_dir is not None:
         try:
             report = merge_nccpl_exports(
-                args.merge_nccpl_dir, output_path=args.flows_out
+                args.merge_nccpl_dir,
+                output_path=args.flows_out,
+                prices_path=args.prices_out,
             )
             print(
                 f"flows: {report.rows_written} row(s), {report.groups} date/sector "
